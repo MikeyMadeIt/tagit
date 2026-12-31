@@ -1,0 +1,18 @@
+# Render Blueprint — https://render.com/docs/blueprint-spec
+# Docker runtime so the same image as Hugging Face Spaces is used
+# (CPU-only torch installed in the Dockerfile, not from PyPI defaults).
+# WARNING: Render's free plan has 512 MB RAM. Measured worker RSS is
+# ~390 MB after inference, so it might fit, but load/concurrent-frame
+# spikes may OOM-restart the free instance. Hugging Face Spaces free CPU (16 GB RAM) is the recommended host;
+# see DEPLOY.md. This file is here if you upgrade Render or want to try.
+services:
+  - type: web
+    name: tagit
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      # Render injects PORT itself; the Dockerfile CMD binds to it.
+      - key: TAGIT_WARMUP
+        value: "1"

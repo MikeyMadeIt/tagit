@@ -38,8 +38,12 @@ def get_model():
     with _model_lock:
         if _model is None:
             try:
+                import torch
                 from ultralytics import YOLO
 
+                # Small free-tier CPUs: cap threads to avoid oversubscription
+                # and memory spikes (inference is serialized anyway).
+                torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
                 _model = YOLO(MODEL_NAME)
                 # Warm up so the first real frame isn't the slow one.
                 _model.predict(np.zeros((64, 64, 3), dtype=np.uint8), verbose=False)
@@ -147,7 +151,23 @@ def too_large(_):
     return jsonify(error="Image too large (max 8 MB)."), 413
 
 
+def _safe_warmup():
+    try:
+        get_model()
+    except Exception:
+        pass  # error surfaces via /api/health
+
+
+# In production (Docker/HF/Render) TAGIT_WARMUP=1 loads the model at boot so
+# the first visitor doesn't wait for it. Locally it stays lazy.
+if os.environ.get("TAGIT_WARMUP") == "1":
+    threading.Thread(target=_safe_warmup, daemon=True).start()
+
+
 if __name__ == "__main__":
+    # Local default stays 5000 on localhost. When a host sets PORT
+    # (Dockerfile sets 7860), bind all interfaces so it's reachable.
     port = int(os.environ.get("PORT", "5000"))
-    print(f"Tagit running at http://127.0.0.1:{port}  (model: {MODEL_NAME})")
-    app.run(host="127.0.0.1", port=port, threaded=True)
+    host = "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
+    print(f"Tagit running at http://{host}:{port}  (model: {MODEL_NAME})")
+    app.run(host=host, port=port, threaded=True)

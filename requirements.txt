@@ -2,6 +2,7 @@
 #   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 # then: pip install -r requirements.txt
 Flask>=3.0,<4
+gunicorn>=22,<24
 opencv-python-headless>=4.8
 ultralytics>=8.3
 numpy>=1.26
