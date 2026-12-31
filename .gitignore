@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+# YOLO weights auto-download on first run (~6 MB), don't commit them
+*.pt
+runs/
+.env

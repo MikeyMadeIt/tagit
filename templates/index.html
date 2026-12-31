@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tagit — point your camera, name the thing</title>
+<meta name="description" content="Real-time object detection in your browser. Webcam in, labeled bounding boxes out. Flask + OpenCV + YOLO.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;900&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' fill='none' stroke='%23ff4d2e' stroke-width='4'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%23ff4d2e'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"><span class="brand-dot"></span></span>
+    <span class="brand-name">TAGIT</span>
+    <span class="brand-sub">object detection, live</span>
+  </div>
+  <div class="topbar-meta">
+    <span class="meta-item"><span class="meta-label">MODEL</span><span id="meta-model">—</span></span>
+    <span class="meta-item"><span class="meta-label">STATUS</span><span id="meta-status" class="status-dot-wrap"><i class="status-dot" id="status-dot"></i><span id="status-text">checking…</span></span></span>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="stage-col">
+    <div class="stage" id="stage">
+      <video id="video" playsinline muted></video>
+      <img id="upload-img" alt="Uploaded photo with detections" hidden>
+      <canvas id="overlay"></canvas>
+
+      <div class="corner tl"></div><div class="corner tr"></div>
+      <div class="corner bl"></div><div class="corner br"></div>
+      <div class="scanline" id="scanline" hidden></div>
+
+      <div class="stage-hud hud-tl"><span id="hud-mode">STANDBY</span></div>
+      <div class="stage-hud hud-tr"><span id="hud-fps">-- FPS</span><span class="hud-sep">·</span><span id="hud-ms">-- ms</span></div>
+      <div class="stage-hud hud-bl"><span id="hud-count">0 objects</span></div>
+
+      <div class="stage-empty" id="stage-empty">
+        <p class="empty-kicker">VIEWFINDER</p>
+        <h1>Point your camera.<br>Tagit names the thing.</h1>
+        <p class="empty-copy">Live bounding boxes and confidence scores for 80 everyday objects — people, phones, laptops, bottles, chairs, dogs, cars and more.</p>
+        <div class="empty-actions">
+          <button class="btn btn-primary" id="btn-start-empty">Start camera</button>
+          <label class="btn btn-ghost" for="file-input">Upload a photo instead</label>
+        </div>
+        <p class="empty-note" id="empty-note">Frames go to the server for detection. Nothing is stored.</p>
+      </div>
+    </div>
+
+    <div class="transport">
+      <button class="btn btn-primary" id="btn-toggle" disabled>Start camera</button>
+      <button class="btn" id="btn-capture" disabled>Capture</button>
+      <label class="btn" for="file-input">Upload photo</label>
+      <input type="file" id="file-input" accept="image/*" hidden>
+      <div class="conf-control">
+        <label for="conf">Confidence <output id="conf-out">35%</output></label>
+        <input type="range" id="conf" min="5" max="95" value="35" step="5">
+      </div>
+    </div>
+    <p class="error-banner" id="error-banner" role="alert" hidden></p>
+  </section>
+
+  <aside class="panel-col">
+    <section class="panel" aria-labelledby="detections-h">
+      <div class="panel-head">
+        <h2 id="detections-h">In frame</h2>
+        <span class="panel-count" id="detections-count">0</span>
+      </div>
+      <ul class="detection-list" id="detection-list">
+        <li class="detection-empty">Nothing tagged yet. Start the camera or upload a photo.</li>
+      </ul>
+    </section>
+
+    <section class="panel" aria-labelledby="captures-h">
+      <div class="panel-head">
+        <h2 id="captures-h">Captures</h2>
+        <span class="panel-count" id="captures-count">0</span>
+      </div>
+      <div class="capture-grid" id="capture-grid">
+        <p class="capture-empty">Screenshots you capture land here, boxes included.</p>
+      </div>
+    </section>
+  </aside>
+</main>
+
+<section class="guide">
+  <div class="guide-head">
+    <h2>What Tagit can spot</h2>
+    <p>80 everyday object types from the COCO dataset. If it is not on this list, Tagit cannot name it yet.</p>
+  </div>
+  <div class="guide-groups" id="guide-groups"></div>
+</section>
+
+<footer class="footer">
+  <p><strong>Tagit</strong> runs Flask + OpenCV + YOLO. Frames go to the server for detection and are never stored. Captures stay in your browser until you download them.</p>
+  <p class="footer-mono">BUILT BY MICHAEL · <span id="footer-model">YOLO</span></p>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
