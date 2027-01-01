@@ -18,9 +18,16 @@ ENV HOME=/home/user \
 WORKDIR /home/user/app
 
 # CPU-only PyTorch first (much smaller than the CUDA build), then app deps.
+# Ultralytics pulls in GUI opencv-python alongside our headless build; the
+# GUI build wins the cv2 namespace and crashes on boot in slim images
+# (ImportError: libxcb.so.1). Remove it and force headless-only, then
+# import-check cv2 at build time so this fails the build, not runtime.
 COPY --chown=user requirements.txt .
 RUN pip install --no-cache-dir --user torch torchvision --index-url https://download.pytorch.org/whl/cpu \
- && pip install --no-cache-dir --user -r requirements.txt
+ && pip install --no-cache-dir --user -r requirements.txt \
+ && pip uninstall -y opencv-python opencv-contrib-python \
+ && pip install --no-cache-dir --user --force-reinstall "opencv-python-headless>=4.8" \
+ && python -c "import cv2; print('cv2', cv2.__version__)"
 
 COPY --chown=user app.py ./
 COPY --chown=user templates ./templates
