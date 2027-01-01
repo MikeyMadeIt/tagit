@@ -4,36 +4,54 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tagit — point your camera, name the thing</title>
-<meta name="theme-color" content="#0d0f10">
-<meta property="og:title" content="Tagit — point your camera, name the thing">
-<meta property="og:description" content="Real-time object detection: webcam in, labeled bounding boxes out. Flask + OpenCV + YOLO.">
-<meta property="og:type" content="website">
 <meta name="description" content="Real-time object detection in your browser. Webcam in, labeled bounding boxes out. Flask + OpenCV + YOLO.">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f3efe6">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0d0f10">
+<meta property="og:title" content="Tagit — point your camera, name the thing">
+<meta property="og:description" content="Real-time object detection: webcam in, labeled bounding boxes out. 80 everyday objects, live. Flask + OpenCV + YOLO.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://tagit-1.onrender.com/">
+<meta property="og:site_name" content="Tagit">
+<meta property="og:image" content="https://tagit-1.onrender.com/og.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Tagit viewfinder frame with labeled detection boxes — point your camera, Tagit names the thing.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Tagit — point your camera, name the thing">
+<meta name="twitter:description" content="Real-time object detection: webcam in, labeled bounding boxes out. Flask + OpenCV + YOLO.">
+<meta name="twitter:image" content="https://tagit-1.onrender.com/og.png">
 <script>try{var t=new URLSearchParams(location.search).get("theme")||localStorage.getItem("tagit-theme");if(t!=="dark"&&t!=="light")t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;900&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/style.css?v=6">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' fill='none' stroke='%23ff4d2e' stroke-width='4'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%23ff4d2e'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:ital,wght@0,400..900;1,400..900&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/style.css?v=7">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+<link rel="manifest" href="/manifest.webmanifest">
 </head>
 <body data-initial-page="{{ page }}">
 <header class="topbar">
-  <div class="brand">
-    <span class="brand-mark" aria-hidden="true"><span class="brand-dot"></span></span>
-    <span class="brand-name">TAGIT</span>
-    <span class="brand-sub">object detection, live</span>
-  </div>
+  <a class="brand" href="/" data-route="detect" aria-label="Tagit — home">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true"><rect x="1.5" y="1.5" width="37" height="37" rx="9" fill="#0d0f10"/><path d="M9 16V11.5A2.5 2.5 0 0 1 11.5 9H16M24 9h4.5A2.5 2.5 0 0 1 31 11.5V16M31 24v4.5a2.5 2.5 0 0 1-2.5 2.5H24M16 31h-4.5A2.5 2.5 0 0 1 9 28.5V24" fill="none" stroke="#ff5a36" stroke-width="3.2" stroke-linecap="round"/><circle cx="20" cy="20" r="3.6" fill="#ff5a36"/></svg>
+    </span>
+    <span class="brand-text"><span class="brand-name">TAGIT</span><span class="brand-sub">object detection, live</span></span>
+  </a>
   <nav class="main-nav" aria-label="Main">
     <a href="/" data-route="detect">Detect</a>
     <a href="/guide" data-route="guide">Guide</a>
     <a href="/about" data-route="about">About</a>
+    <a href="/privacy" data-route="privacy">Privacy</a>
+    <a href="/terms" data-route="terms">Terms</a>
   </nav>
   <div class="topbar-meta">
+    <span class="status-pill" title="Detection model and server status"><i class="status-dot" id="status-dot"></i><span id="meta-model">YOLO</span><span class="status-sep" aria-hidden="true">·</span><span id="status-text">checking…</span></span>
     <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Switch color theme" title="Switch theme (T)">
-      <svg class="icon-sun" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
-      <svg class="icon-moon" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
     </button>
-    <span class="meta-item"><span class="meta-label">MODEL</span><span id="meta-model">—</span></span>
-    <span class="meta-item"><span class="meta-label">STATUS</span><span class="status-dot-wrap"><i class="status-dot" id="status-dot"></i><span id="status-text">checking…</span></span></span>
   </div>
 </header>
 
@@ -201,11 +219,39 @@
 </main>
 
 <footer class="footer">
-  <p><strong>Tagit</strong> runs Flask + OpenCV + YOLO. Frames go to the server for detection and are never stored. Captures stay in your browser until you download them.</p>
-  <nav class="footer-nav" aria-label="Footer">
-    <a href="/" data-route="detect">Detect</a><a href="/guide" data-route="guide">Guide</a><a href="/about" data-route="about">About</a><a href="/privacy" data-route="privacy">Privacy</a><a href="/terms" data-route="terms">Terms</a><a href="https://github.com/MikeyMadeIt/tagit" target="_blank" rel="noopener">GitHub</a>
-  </nav>
-  <p class="footer-mono">BUILT BY MICHAEL · <span id="footer-model">YOLO</span></p>
+  <div class="footer-grid">
+    <div class="footer-brand">
+      <a class="brand footer-logo" href="/" data-route="detect" aria-label="Tagit — home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" width="32" height="32" aria-hidden="true"><rect x="1.5" y="1.5" width="37" height="37" rx="9" fill="#0d0f10"/><path d="M9 16V11.5A2.5 2.5 0 0 1 11.5 9H16M24 9h4.5A2.5 2.5 0 0 1 31 11.5V16M31 24v4.5a2.5 2.5 0 0 1-2.5 2.5H24M16 31h-4.5A2.5 2.5 0 0 1 9 28.5V24" fill="none" stroke="#ff5a36" stroke-width="3.2" stroke-linecap="round"/><circle cx="20" cy="20" r="3.6" fill="#ff5a36"/></svg>
+        </span>
+        <span class="brand-name">TAGIT</span>
+      </a>
+      <p>Point your camera. Tagit names the thing. Live bounding boxes and confidence scores for 80 everyday objects.</p>
+      <p class="footer-note">Frames go to the server for detection and are never stored. Captures stay in your browser until you download them.</p>
+    </div>
+    <nav class="footer-col" aria-label="Explore">
+      <h3>Explore</h3>
+      <a href="/" data-route="detect">Detect</a>
+      <a href="/guide" data-route="guide">Object guide</a>
+      <a href="/about" data-route="about">About</a>
+    </nav>
+    <nav class="footer-col" aria-label="Legal and code">
+      <h3>Legal &amp; code</h3>
+      <a href="/privacy" data-route="privacy">Privacy</a>
+      <a href="/terms" data-route="terms">Terms</a>
+      <a href="https://github.com/MikeyMadeIt/tagit" target="_blank" rel="noopener">GitHub ↗</a>
+    </nav>
+    <div class="footer-col footer-stack">
+      <h3>Under the hood</h3>
+      <p>Flask + OpenCV + <span id="footer-model">YOLO</span></p>
+      <p>Models pretrained on COCO.<br>Ultralytics YOLO · AGPL-3.0</p>
+    </div>
+  </div>
+  <div class="footer-base">
+    <p>© 2027 Tagit · Built by <a href="https://github.com/MikeyMadeIt" target="_blank" rel="noopener">Michael</a></p>
+    <p class="footer-mono">80 CLASSES · NO ACCOUNTS · NO TRACKING</p>
+  </div>
 </footer>
 
 <nav class="mobile-nav" aria-label="Mobile">
@@ -215,6 +261,6 @@
   <a href="/privacy" data-route="privacy"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/></svg>Privacy</a>
   <a href="/terms" data-route="terms"><svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg>Terms</a>
 </nav>
-<script src="/static/app.js?v=6"></script>
+<script src="/static/app.js?v=7"></script>
 </body>
 </html>

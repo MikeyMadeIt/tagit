@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://tagit-1.onrender.com/og.png" alt="Tagit — point your camera, Tagit names the thing" width="720">
+</p>
+
 # Tagit
 
 **Point your camera. Tagit names the thing.**

@@ -33,7 +33,7 @@ import time
 
 import cv2
 import numpy as np
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
 
 cv2.setNumThreads(1)  # decode/resize don't need thread arenas on 512 MB
 
@@ -365,6 +365,158 @@ def detect():
         mode=mode,
         imgsz=imgsz,
     )
+
+
+# ---------- brand assets: logo, favicons, OG frame ----------
+# Generated at runtime with Pillow (already an Ultralytics dependency) and
+# cached in memory: binary files don't survive the text-only snapshot push
+# to GitHub, and the slim Docker image has no system fonts — Pillow's
+# bundled font (load_default(size=...)) renders everywhere. The mark is
+# one drawing used at every size: dark rounded tile, signal-red
+# viewfinder corner brackets, center dot. Same art as the topbar SVG.
+_BRAND_CACHE = {}
+_SIGNAL = (255, 90, 54)
+_TILE = (13, 15, 16)
+_PAPER = (243, 239, 230)
+
+
+def _draw_mark(draw, x, y, size, tile=True):
+    """Viewfinder-bracket logo mark inside the box (x, y, size)."""
+    s = size
+    if tile:
+        draw.rounded_rectangle([x, y, x + s, y + s], radius=s * 0.22, fill=_TILE)
+    inset, arm, w = s * 0.225, s * 0.175, max(2, round(s * 0.08))
+    x0, y0, x1, y1 = x + inset, y + inset, x + s - inset, y + s - inset
+    for cx, cy, dx, dy in ((x0, y0, 1, 1), (x1, y0, -1, 1),
+                           (x1, y1, -1, -1), (x0, y1, 1, -1)):
+        draw.line([cx + dx * arm, cy, cx, cy, cx, cy + dy * arm],
+                  fill=_SIGNAL, width=w, joint="curve")
+    r = s * 0.09
+    draw.ellipse([x + s / 2 - r, y + s / 2 - r, x + s / 2 + r, y + s / 2 + r],
+                 fill=_SIGNAL)
+
+
+def _icon_png(size):
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+    scale = 4  # supersample, then downscale for clean edges
+    img = Image.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
+    _draw_mark(ImageDraw.Draw(img), 0, 0, size * scale)
+    img = img.resize((size, size), Image.LANCZOS)
+    buf = BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _og_png():
+    """1200x630 social frame: dark viewfinder, sample tags, wordmark."""
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw, ImageFont
+    W, H = 1200, 630
+    img = Image.new("RGB", (W, H), _TILE)
+    d = ImageDraw.Draw(img, "RGBA")
+    # faint rule-of-thirds grid + signal glow, like the live stage
+    for gx in (W // 3, 2 * W // 3):
+        d.line([gx, 0, gx, H], fill=(255, 255, 255, 18), width=1)
+    for gy in (H // 3, 2 * H // 3):
+        d.line([0, gy, W, gy], fill=(255, 255, 255, 18), width=1)
+    for r in range(340, 0, -12):
+        d.ellipse([W - 130 - r, -170 - r, W - 130 + r, -170 + r],
+                  fill=(255, 90, 54, 3))
+    # viewfinder corner brackets framing the whole card
+    inset, arm, w = 40, 64, 7
+    for cx, cy, dx, dy in ((inset, inset, 1, 1), (W - inset, inset, -1, 1),
+                           (W - inset, H - inset, -1, -1), (inset, H - inset, 1, -1)):
+        d.line([cx + dx * arm, cy, cx, cy, cx, cy + dy * arm],
+               fill=(255, 255, 255, 235), width=w, joint="curve")
+    # sample detection boxes (original art, echoes the real overlay)
+    def tag(x, y, x2, y2, label, color):
+        d.rectangle([x, y, x2, y2], outline=color, width=4)
+        f = ImageFont.load_default(size=27)
+        tw = d.textlength(label, font=f)
+        d.rectangle([x - 2, y - 40, x + tw + 22, y - 2], fill=color)
+        d.text((x + 10, y - 35), label, font=f, fill=(10, 12, 13))
+    tag(760, 150, 930, 470, "person 91%", (62, 207, 142))
+    tag(950, 300, 1115, 415, "laptop 88%", (80, 170, 255))
+    tag(690, 420, 762, 540, "bottle 76%", (255, 176, 32))
+    # logo + wordmark + tagline, left aligned
+    _draw_mark(d, 84, 92, 96)
+    f_word = ImageFont.load_default(size=118)
+    d.text((84, 216), "TAGIT", font=f_word, fill=_PAPER, stroke_width=3,
+           stroke_fill=_PAPER)
+    f_tag = ImageFont.load_default(size=44)
+    d.text((88, 356), "Point your camera.", font=f_tag, fill=_PAPER)
+    d.text((88, 412), "Tagit names the thing.", font=f_tag, fill=_SIGNAL)
+    f_sub = ImageFont.load_default(size=29)
+    d.text((88, 492), "Real-time object detection · 80 objects",
+           font=f_sub, fill=(174, 180, 186))
+    d.text((88, 534), "Flask + OpenCV + YOLO", font=f_sub, fill=(174, 180, 186))
+    buf = BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _brand_response(key, maker, mimetype):
+    if key not in _BRAND_CACHE:
+        _BRAND_CACHE[key] = maker()
+    resp = Response(_BRAND_CACHE[key], mimetype=mimetype)
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
+
+@app.get("/og.png")
+def og_image():
+    return _brand_response("og", _og_png, "image/png")
+
+
+@app.get("/icon-192.png")
+def icon_192():
+    return _brand_response("icon192", lambda: _icon_png(192), "image/png")
+
+
+@app.get("/icon-512.png")
+def icon_512():
+    return _brand_response("icon512", lambda: _icon_png(512), "image/png")
+
+
+@app.get("/apple-touch-icon.png")
+def apple_touch_icon():
+    return _brand_response("apple", lambda: _icon_png(180), "image/png")
+
+
+@app.get("/favicon.ico")
+def favicon_ico():
+    return _brand_response("icon64", lambda: _icon_png(64), "image/png")
+
+
+@app.get("/favicon.svg")
+def favicon_svg():
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">'
+        '<rect x="1.5" y="1.5" width="37" height="37" rx="9" fill="#0d0f10"/>'
+        '<path d="M9 16V11.5A2.5 2.5 0 0 1 11.5 9H16M24 9h4.5A2.5 2.5 0 0 1 '
+        '31 11.5V16M31 24v4.5a2.5 2.5 0 0 1-2.5 2.5H24M16 31h-4.5A2.5 2.5 '
+        '0 0 1 9 28.5V24" fill="none" stroke="#ff5a36" stroke-width="3.2" '
+        'stroke-linecap="round"/><circle cx="20" cy="20" r="3.6" '
+        'fill="#ff5a36"/></svg>'
+    )
+    return _brand_response("svg", lambda: svg.encode(), "image/svg+xml")
+
+
+@app.get("/manifest.webmanifest")
+def manifest():
+    body = (
+        '{"name":"Tagit","short_name":"Tagit",'
+        '"description":"Point your camera. Tagit names the thing.",'
+        '"start_url":"/","display":"standalone",'
+        '"background_color":"#0d0f10","theme_color":"#0d0f10",'
+        '"icons":[{"src":"/icon-192.png","sizes":"192x192","type":"image/png"},'
+        '{"src":"/icon-512.png","sizes":"512x512","type":"image/png"}]}'
+    )
+    return _brand_response("manifest", lambda: body.encode(),
+                           "application/manifest+json")
 
 
 @app.errorhandler(413)
