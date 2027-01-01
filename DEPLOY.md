@@ -5,15 +5,15 @@ Python server (not Vercel). Two free paths are prepared in this repo:
 
 | Host | Free tier reality | Verdict |
 |---|---|---|
-| **Hugging Face Spaces** (Docker) | Free CPU: 2 vCPU, **16 GB RAM**, 50 GB disk. Sleeps after ~48h of no visitors; first visit after sleep takes a minute to wake. | ✅ **Recommended** — RAM is plenty for PyTorch. |
-| Render (Docker, `render.yaml`) | Free: **512 MB RAM**, spins down after 15 min idle, ~50s cold start. Measured locally: worker RSS ~390 MB after inference, so it *might* fit, but spikes during model load/concurrent frames can OOM-restart it. | ⚠️ Try only if you prefer Render; upgrade RAM if it OOMs. |
+| Render (Docker, `render.yaml`) | Free: **512 MB RAM**, spins down after 15 min idle, ~50s cold start. Measured locally: worker RSS ~390 MB after inference, so it *might* fit, but spikes during model load/concurrent frames can OOM-restart it. | ✅ **Free path** — upgrade RAM if it OOMs. |
+| **Hugging Face Spaces** (Docker) | As of 2027-01-01, Gradio/Docker Spaces **require a paid PRO plan** (only Static Spaces are free), so this is no longer a free option. | ⚠️ Only if you already pay for HF PRO. |
 
 Webcam note: browsers only allow camera access on HTTPS (or localhost).
 Both hosts serve HTTPS, so the webcam works on the live link.
 
 ---
 
-## Option A — Hugging Face Spaces (recommended, ~5 minutes)
+## Option A — Hugging Face Spaces (paid PRO required for Docker)
 
 1. Create a free account at https://huggingface.co/join (if you don't have one).
 2. Go to https://huggingface.co/new-space
@@ -52,7 +52,8 @@ Both hosts serve HTTPS, so the webcam works on the live link.
    ```
 
 5. Commit/push. HF builds the Docker image automatically (first build
-   ~5–10 min: it installs CPU PyTorch and pre-downloads the YOLO weights).
+   ~5–10 min: it installs CPU PyTorch; YOLO weights download at runtime
+   on first boot, not at build time).
    Watch progress in the Space's **Logs** tab.
 6. When status is **Running**, your live link is:
    `https://huggingface.co/spaces/<your-username>/tagit`

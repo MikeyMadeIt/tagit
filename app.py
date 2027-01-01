@@ -26,31 +26,86 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_BYTES
 
 _model = None
-_model_lock = threading.Lock()
+_model_lock = threading.Lock()  # serializes inference
+_load_lock = threading.Lock()  # guards load-state transitions
 _model_error = None
+_model_state = "not_loaded"  # not_loaded | loading | ready | error
+_model_ready = threading.Event()
 
 
-def get_model():
-    """Load YOLO once, lazily. Weights auto-download on first use (~6 MB)."""
-    global _model, _model_error
-    if _model is not None:
+class ModelNotReady(Exception):
+    """Model is still downloading/loading; caller should retry shortly."""
+
+
+def _model_path():
+    """Where weights live. Must be writable by the (non-root) server user.
+
+    TAGIT_MODEL may be a plain name (yolo11n.pt) or a path. Plain names go
+    into TAGIT_MODEL_DIR (Docker sets it under the app dir, owned by
+    user 1000), else the current directory, else /tmp.
+    """
+    if os.path.dirname(MODEL_NAME):
+        return MODEL_NAME
+    candidates = [os.environ.get("TAGIT_MODEL_DIR"), os.getcwd(), "/tmp/tagit-models"]
+    for directory in candidates:
+        if not directory:
+            continue
+        try:
+            os.makedirs(directory, exist_ok=True)
+            if os.access(directory, os.W_OK):
+                return os.path.join(directory, MODEL_NAME)
+        except OSError:
+            continue
+    return MODEL_NAME
+
+
+def _load_model():
+    """Download (first run, ~6 MB) + load YOLO. Runs in a background thread."""
+    global _model, _model_error, _model_state
+    try:
+        import torch
+        from ultralytics import YOLO
+
+        # Small free-tier CPUs: cap threads to avoid oversubscription
+        # and memory spikes (inference is serialized anyway).
+        torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+        model = YOLO(_model_path())  # downloads weights here if missing
+        # Warm up so the first real frame isn't the slow one.
+        model.predict(np.zeros((64, 64, 3), dtype=np.uint8), verbose=False)
+        _model = model
+        _model_state = "ready"
+    except Exception as exc:  # keep server up, report via /api/health
+        _model_error = f"{type(exc).__name__}: {exc}"
+        _model_state = "error"
+    finally:
+        _model_ready.set()
+
+
+def ensure_model_loading():
+    """Start the background load once; safe to call from any request."""
+    global _model_state
+    with _load_lock:
+        if _model_state in ("loading", "ready"):
+            return
+        _model_state = "loading"
+        _model_ready.clear()
+        threading.Thread(target=_load_model, daemon=True).start()
+
+
+def get_model(wait_seconds=0):
+    """Return the loaded model, optionally waiting for the download/load.
+
+    Raises ModelNotReady if still loading after the wait, or RuntimeError
+    if loading failed.
+    """
+    ensure_model_loading()
+    if _model_state != "ready" and wait_seconds > 0:
+        _model_ready.wait(wait_seconds)
+    if _model_state == "ready":
         return _model
-    with _model_lock:
-        if _model is None:
-            try:
-                import torch
-                from ultralytics import YOLO
-
-                # Small free-tier CPUs: cap threads to avoid oversubscription
-                # and memory spikes (inference is serialized anyway).
-                torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
-                _model = YOLO(MODEL_NAME)
-                # Warm up so the first real frame isn't the slow one.
-                _model.predict(np.zeros((64, 64, 3), dtype=np.uint8), verbose=False)
-            except Exception as exc:  # keep server up, report via /api/health
-                _model_error = f"{type(exc).__name__}: {exc}"
-                raise
-    return _model
+    if _model_state == "error":
+        raise RuntimeError(_model_error or "Model failed to load.")
+    raise ModelNotReady("Model is still loading (first boot downloads the YOLO weights).")
 
 
 @app.get("/")
@@ -60,26 +115,32 @@ def index():
 
 @app.get("/api/health")
 def health():
-    try:
-        model = get_model()
+    # Non-blocking: hosts (Render) health-check this during boot, while the
+    # weights may still be downloading. Report "loading" honestly with 200
+    # so the service counts as up; only a real load failure is a 503.
+    ensure_model_loading()
+    if _model_state == "ready":
         return jsonify(
             status="ok",
             model=MODEL_NAME,
-            classes=len(model.names),
-            device=str(model.device),
+            classes=len(_model.names),
+            device=str(_model.device),
         )
-    except Exception:
+    if _model_state == "error":
         return jsonify(status="model_error", model=MODEL_NAME, error=_model_error), 503
+    return jsonify(status="loading", model=MODEL_NAME, classes=None, device=None)
 
 
 @app.get("/api/classes")
 def classes():
     try:
-        model = get_model()
-        names = [model.names[i] for i in sorted(model.names)]
-        return jsonify(classes=names, count=len(names))
+        model = get_model(wait_seconds=30)
+    except ModelNotReady as exc:
+        return jsonify(error=str(exc), retry=True), 503
     except Exception:
         return jsonify(error="Model unavailable", detail=_model_error), 503
+    names = [model.names[i] for i in sorted(model.names)]
+    return jsonify(classes=names, count=len(names))
 
 
 def _decode_frame():
@@ -113,7 +174,10 @@ def detect():
     except (ValueError, TypeError) as exc:
         return jsonify(error=str(exc)), 400
     try:
-        model = get_model()
+        # First frame after a cold boot may wait for the weights download.
+        model = get_model(wait_seconds=90)
+    except ModelNotReady as exc:
+        return jsonify(error=f"{exc} Try again in a few seconds.", retry=True), 503
     except Exception:
         return jsonify(error="Model unavailable", detail=_model_error), 503
 
@@ -151,17 +215,11 @@ def too_large(_):
     return jsonify(error="Image too large (max 8 MB)."), 413
 
 
-def _safe_warmup():
-    try:
-        get_model()
-    except Exception:
-        pass  # error surfaces via /api/health
-
-
-# In production (Docker/HF/Render) TAGIT_WARMUP=1 loads the model at boot so
-# the first visitor doesn't wait for it. Locally it stays lazy.
+# In production (Docker/Render) TAGIT_WARMUP=1 downloads + loads the model
+# at boot in the background so the first visitor doesn't wait for it.
+# Locally it stays lazy (first request triggers the same background load).
 if os.environ.get("TAGIT_WARMUP") == "1":
-    threading.Thread(target=_safe_warmup, daemon=True).start()
+    ensure_model_loading()
 
 
 if __name__ == "__main__":

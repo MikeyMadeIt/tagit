@@ -253,19 +253,34 @@ async function init() {
     `<div class="guide-group"><h3>${name}</h3><ul>${[...new Set(items)].map((i) => `<li>${i}</li>`).join("")}</ul></div>`
   ).join("");
   btnToggle.disabled = false;
-  try {
-    const res = await fetch("/api/health");
-    const data = await res.json();
-    if (res.ok) {
-      $("meta-model").textContent = data.model.replace(".pt", "").toUpperCase();
-      $("footer-model").textContent = data.model.replace(".pt", "").toUpperCase();
-      $("status-dot").className = "status-dot ok";
-      $("status-text").textContent = "ready";
-    } else throw new Error(data.error || "model error");
-  } catch (err) {
-    $("status-dot").className = "status-dot bad";
-    $("status-text").textContent = "backend issue";
-    showError(`Backend/model problem: ${err.message}. Check that the Flask server is running.`);
+  // Poll health: on a cold boot the server downloads/loads the model in the
+  // background and reports "loading" — that's normal, not an error.
+  for (let attempt = 0; attempt < 40; attempt++) {
+    try {
+      const res = await fetch("/api/health");
+      const data = await res.json();
+      if (data.model) {
+        $("meta-model").textContent = data.model.replace(".pt", "").toUpperCase();
+        $("footer-model").textContent = data.model.replace(".pt", "").toUpperCase();
+      }
+      if (res.ok && data.status === "ok") {
+        $("status-dot").className = "status-dot ok";
+        $("status-text").textContent = "ready";
+        break;
+      }
+      if (res.ok && data.status === "loading") {
+        $("status-dot").className = "status-dot";
+        $("status-text").textContent = "loading model…";
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+      throw new Error(data.error || "model error");
+    } catch (err) {
+      $("status-dot").className = "status-dot bad";
+      $("status-text").textContent = "backend issue";
+      showError(`Backend/model problem: ${err.message}. Check that the Flask server is running.`);
+      break;
+    }
   }
   setHud();
 }

@@ -13,21 +13,24 @@ ENV HOME=/home/user \
     PIP_NO_CACHE_DIR=1 \
     YOLO_CONFIG_DIR=/tmp/Ultralytics \
     MPLCONFIGDIR=/tmp/matplotlib \
+    TAGIT_MODEL_DIR=/home/user/app/models \
     TAGIT_WARMUP=1
 WORKDIR /home/user/app
 
 # CPU-only PyTorch first (much smaller than the CUDA build), then app deps.
 COPY --chown=user requirements.txt .
-RUN pip install --user torch torchvision --index-url https://download.pytorch.org/whl/cpu \
- && pip install --user -r requirements.txt
+RUN pip install --no-cache-dir --user torch torchvision --index-url https://download.pytorch.org/whl/cpu \
+ && pip install --no-cache-dir --user -r requirements.txt
 
 COPY --chown=user app.py ./
 COPY --chown=user templates ./templates
 COPY --chown=user static ./static
 
-# Pre-download YOLO weights at build time so first request isn't slow
-# and the Space works even if outbound network is restricted at runtime.
-RUN python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')"
+# NOTE: YOLO weights are NOT downloaded at build time. Render's build
+# environment failed that step (network restricted during build), which
+# killed the whole deploy. Instead app.py downloads yolo11n.pt (~6 MB)
+# at runtime into TAGIT_MODEL_DIR (writable by user 1000) during the
+# warmup thread; /api/health reports "loading" until it's ready.
 
 EXPOSE 7860
 # One worker: the model is ~loaded once and inference is serialized in app.py.
