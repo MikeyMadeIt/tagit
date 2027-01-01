@@ -47,7 +47,7 @@ if DEFAULT_MODE not in MODELS:
 # 640+TTA peak 334 MB with the BEST accuracy (bus .93, tie .79, no
 # duplicate ties) vs 768 no-TTA 333 MB (bus .91, tie .66 + dupes).
 IMGSZ = {("fast", "live"): 640, ("accurate", "live"): 640,
-         ("fast", "photo"): 768, ("accurate", "photo"): 640}
+         ("fast", "photo"): 768, ("accurate", "photo"): 768}
 # Server-side cap on decoded frame size (longest side) BEFORE inference,
 # so a full-res phone photo can't blow up decode/letterbox memory.
 FRAME_CAP = {"live": 1024, "photo": 1280}
@@ -55,6 +55,17 @@ MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB per frame, plenty for webcam JPEGs
 # COCO class names are identical for both models; cache them so health/
 # classes never need to hold a model reference across a swap.
 CLASS_NAMES = None
+
+
+def _rss_mb():
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 0
 
 
 def _trim_memory():
@@ -291,11 +302,14 @@ def detect():
             return jsonify(error="Model is switching, retry.", retry=True), 503
         model = _model
         start = time.perf_counter()  # inference only, not load/queue wait
-        # Photo + Accurate gets test-time augmentation at imgsz 640
-        # (was 960: bench showed better accuracy AND ~70 MB less peak).
+        # NO test-time augmentation: even at imgsz 640 it OOM-killed
+        # Render's 512 MB worker when it ran after an Accurate live
+        # frame + model swap (live-verified 502, 2027-01-01). Photo
+        # Accurate at imgsz 768 without TTA benched bus .91 / tie .66.
+        # Reliability first.
         result = model.predict(img, conf=conf, imgsz=imgsz, iou=0.5,
                                max_det=40, verbose=False,
-                               augment=(quality == "photo" and mode == "accurate"))[0]
+                               augment=False)[0]
         names = model.names
         boxes = [(names[int(b.cls[0])], float(b.conf[0]),
                   [float(v) for v in b.xyxy[0].tolist()]) for b in result.boxes]
@@ -306,8 +320,9 @@ def detect():
     finally:
         _model_lock.release()
         del img
-        if quality == "photo":
-            _trim_memory()  # TTA arenas back to the OS
+        # Keep arenas from creeping toward the 512 MB ceiling.
+        if quality == "photo" or _rss_mb() > 400:
+            _trim_memory()
     inference_ms = round((time.perf_counter() - start) * 1000, 1)
 
     detections = []
