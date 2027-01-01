@@ -19,16 +19,17 @@
   </div>
   <div class="topbar-meta">
     <span class="meta-item"><span class="meta-label">MODEL</span><span id="meta-model">—</span></span>
-    <span class="meta-item"><span class="meta-label">STATUS</span><span id="meta-status" class="status-dot-wrap"><i class="status-dot" id="status-dot"></i><span id="status-text">checking…</span></span></span>
+    <span class="meta-item"><span class="meta-label">STATUS</span><span class="status-dot-wrap"><i class="status-dot" id="status-dot"></i><span id="status-text">checking…</span></span></span>
   </div>
 </header>
 
 <main class="layout">
   <section class="stage-col">
     <div class="stage" id="stage">
-      <video id="video" playsinline muted></video>
+      <video id="video" playsinline muted autoplay></video>
       <img id="upload-img" alt="Uploaded photo with detections" hidden>
       <canvas id="overlay"></canvas>
+      <div class="stage-vignette" aria-hidden="true"></div>
 
       <div class="corner tl"></div><div class="corner tr"></div>
       <div class="corner bl"></div><div class="corner br"></div>
@@ -37,6 +38,17 @@
       <div class="stage-hud hud-tl"><span id="hud-mode">STANDBY</span></div>
       <div class="stage-hud hud-tr"><span id="hud-fps">-- FPS</span><span class="hud-sep">·</span><span id="hud-ms">-- ms</span></div>
       <div class="stage-hud hud-bl"><span id="hud-count">0 objects</span></div>
+      <div class="stage-hud hud-br" id="hud-cam" hidden><span id="hud-cam-text">FRONT CAM</span></div>
+
+      <div class="stage-controls" id="stage-controls" hidden>
+        <button class="ctl-btn" id="btn-flip" type="button" aria-label="Switch camera" title="Switch camera">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+        </button>
+        <button class="shutter" id="btn-shutter" type="button" aria-label="Capture screenshot" title="Capture"></button>
+        <button class="ctl-btn ctl-stop" id="btn-stop" type="button" aria-label="Stop camera" title="Stop camera">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
+        </button>
+      </div>
 
       <div class="stage-empty" id="stage-empty">
         <p class="empty-kicker">VIEWFINDER</p>
@@ -46,20 +58,25 @@
           <button class="btn btn-primary" id="btn-start-empty">Start camera</button>
           <label class="btn btn-ghost" for="file-input">Upload a photo instead</label>
         </div>
-        <p class="empty-note" id="empty-note">Frames go to the server for detection. Nothing is stored.</p>
+        <p class="empty-note">Frames go to the server for detection. Nothing is stored.</p>
       </div>
     </div>
 
     <div class="transport">
-      <button class="btn btn-primary" id="btn-toggle" disabled>Start camera</button>
+      <button class="btn btn-primary" id="btn-toggle">Start camera</button>
       <button class="btn" id="btn-capture" disabled>Capture</button>
       <label class="btn" for="file-input">Upload photo</label>
       <input type="file" id="file-input" accept="image/*" hidden>
+      <div class="model-switch" role="group" aria-label="Detection model">
+        <button type="button" id="model-fast" aria-pressed="false">Fast</button>
+        <button type="button" id="model-accurate" class="active" aria-pressed="true">Accurate</button>
+      </div>
       <div class="conf-control">
-        <label for="conf">Confidence <output id="conf-out">35%</output></label>
-        <input type="range" id="conf" min="5" max="95" value="35" step="5">
+        <label for="conf">Confidence <output id="conf-out">25%</output></label>
+        <input type="range" id="conf" min="5" max="95" value="25" step="5">
       </div>
     </div>
+    <p class="transport-note" id="model-note">Accurate uses the bigger YOLO11s model — sharper tags, slower frames. Fast is YOLO11n.</p>
     <p class="error-banner" id="error-banner" role="alert" hidden></p>
   </section>
 
@@ -89,7 +106,7 @@
 <section class="guide">
   <div class="guide-head">
     <h2>What Tagit can spot</h2>
-    <p>80 everyday object types from the COCO dataset. If it is not on this list, Tagit cannot name it yet.</p>
+    <p>80 everyday object types from the COCO dataset. If it is not on this list, Tagit cannot name it yet. Good light and a steady hand help a lot.</p>
   </div>
   <div class="guide-groups" id="guide-groups"></div>
 </section>

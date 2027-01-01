@@ -1,8 +1,8 @@
 "use strict";
-/* Tagit frontend: webcam/upload -> POST /api/detect -> draw boxes on overlay. */
+/* Tagit frontend: webcam/upload -> POST /api/detect -> smoothed boxes on overlay. */
 
 const $ = (id) => document.getElementById(id);
-const video = $("video"), overlay = $("overlay"), ctx = overlay.getContext("2d");
+const stage = $("stage"), video = $("video"), overlay = $("overlay"), ctx = overlay.getContext("2d");
 const uploadImg = $("upload-img"), stageEmpty = $("stage-empty"), scanline = $("scanline");
 const btnToggle = $("btn-toggle"), btnCapture = $("btn-capture"), btnStartEmpty = $("btn-start-empty");
 const confInput = $("conf"), confOut = $("conf-out"), errorBanner = $("error-banner");
@@ -20,7 +20,13 @@ const GROUPS = {
 };
 
 let stream = null, running = false, inFlight = false, mode = "idle"; // idle | live | upload
+let facing = "user";           // front camera first: he wants to see himself
+let modelMode = "accurate";    // fast = YOLO11n, accurate = YOLO11s
 let lastDetections = [], frameTimes = [], captures = 0;
+let tracks = [];               // smoothed boxes: {label,conf,x1,y1,x2,y2,tx1..,alpha,seen}
+let rafId = null;
+
+const mirrored = () => mode === "live" && facing === "user";
 
 function colorFor(label) {
   let h = 0;
@@ -35,46 +41,118 @@ function setHud() {
   $("hud-mode").textContent = mode === "live" ? "● LIVE" : mode === "upload" ? "PHOTO" : "STANDBY";
   $("hud-mode").classList.toggle("live", mode === "live");
   $("hud-count").textContent = `${lastDetections.length} object${lastDetections.length === 1 ? "" : "s"}`;
+  $("hud-cam").hidden = mode !== "live";
+  $("hud-cam-text").textContent = facing === "user" ? "FRONT CAM" : "BACK CAM";
 }
 
-/* ---------- drawing ---------- */
-function fitOverlay() {
-  const r = overlay.getBoundingClientRect();
-  overlay.width = Math.round(r.width * devicePixelRatio);
-  overlay.height = Math.round(r.height * devicePixelRatio);
+/* ---------- stage sizing: follow the stream, don't letterbox it away ---------- */
+function fitStageToMedia(mw, mh) {
+  if (!mw || !mh) return;
+  stage.style.aspectRatio = `${mw} / ${mh}`;
+  stage.style.width = `min(100%, calc(82dvh * ${mw} / ${mh}))`;
+  stage.classList.toggle("portrait", mh > mw);
 }
 function mediaRect() {
-  // Where the media actually renders inside the stage (object-fit aware).
   const sw = overlay.width, sh = overlay.height;
   const mw = mode === "upload" ? uploadImg.naturalWidth : video.videoWidth;
   const mh = mode === "upload" ? uploadImg.naturalHeight : video.videoHeight;
   if (!mw || !mh) return { x: 0, y: 0, w: sw, h: sh };
-  const scale = mode === "upload" ? Math.min(sw / mw, sh / mh) : Math.max(sw / mw, sh / mh);
+  const scale = Math.min(sw / mw, sh / mh); // stage matches media aspect; contain == cover
   const w = mw * scale, h = mh * scale;
   return { x: (sw - w) / 2, y: (sh - h) / 2, w, h };
 }
+
+/* ---------- smoothed box drawing (kills flicker at ~1 FPS) ---------- */
+function iou(a, b) {
+  const x1 = Math.max(a.x1, b.x1), y1 = Math.max(a.y1, b.y1);
+  const x2 = Math.min(a.x2, b.x2), y2 = Math.min(a.y2, b.y2);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  const union = (a.x2-a.x1)*(a.y2-a.y1) + (b.x2-b.x1)*(b.y2-b.y1) - inter;
+  return union > 0 ? inter / union : 0;
+}
+function ingestDetections(dets) {
+  const now = performance.now();
+  const used = new Set();
+  for (const d of dets) {
+    let best = null, bestIou = 0.25;
+    for (const t of tracks) {
+      if (used.has(t) || t.label !== d.label) continue;
+      const v = iou(t, d);
+      if (v > bestIou) { bestIou = v; best = t; }
+    }
+    if (best) {
+      Object.assign(best, { tx1: d.x1, ty1: d.y1, tx2: d.x2, ty2: d.y2,
+                            tconf: d.confidence, seen: now });
+      used.add(best);
+    } else {
+      const t = { label: d.label, conf: d.confidence, tconf: d.confidence,
+                  x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2,
+                  tx1: d.x1, ty1: d.y1, tx2: d.x2, ty2: d.y2,
+                  alpha: 0, seen: now };
+      tracks.push(t); used.add(t);
+    }
+  }
+  startDrawLoop();
+}
+function startDrawLoop() {
+  if (rafId) return;
+  const step = () => {
+    const now = performance.now();
+    let alive = false;
+    for (const t of tracks) {
+      const fresh = mode === "upload" || now - t.seen < 1600; // photo boxes persist
+      t.alpha += ((fresh ? 1 : 0) - t.alpha) * 0.18;
+      for (const k of ["x1","y1","x2","y2"]) t[k] += (t["t"+k] - t[k]) * 0.35;
+      t.conf += (t.tconf - t.conf) * 0.35;
+      if (t.alpha > 0.02) alive = true;
+    }
+    tracks = tracks.filter((t) => mode === "upload" || t.alpha > 0.02 || now - t.seen < 1600);
+    drawBoxes();
+    rafId = alive || mode === "live" ? requestAnimationFrame(step) : null;
+    if (!rafId) drawBoxes();
+  };
+  rafId = requestAnimationFrame(step);
+}
 function drawBoxes() {
-  fitOverlay();
+  const r = overlay.getBoundingClientRect();
+  const W = Math.round(r.width * devicePixelRatio), H = Math.round(r.height * devicePixelRatio);
+  if (overlay.width !== W || overlay.height !== H) { overlay.width = W; overlay.height = H; }
   const { x, y, w, h } = mediaRect();
-  ctx.clearRect(0, 0, overlay.width, overlay.height);
-  const lw = Math.max(2, overlay.width / 420);
+  ctx.clearRect(0, 0, W, H);
+  const lw = Math.max(2, W / 380);
+  const fontPx = Math.max(13, W / 46);
   ctx.lineWidth = lw;
-  ctx.font = `600 ${Math.max(13, overlay.width / 52)}px "IBM Plex Mono", monospace`;
-  for (const d of lastDetections) {
-    const bx = x + d.x1 * w, by = y + d.y1 * h;
-    const bw = (d.x2 - d.x1) * w, bh = (d.y2 - d.y1) * h;
-    const color = colorFor(d.label);
+  ctx.font = `600 ${fontPx}px "IBM Plex Mono", monospace`;
+  for (const t of tracks) {
+    // Preview is mirrored for the front camera; flip box x to stay glued.
+    const nx1 = mirrored() ? 1 - t.x2 : t.x1;
+    const nx2 = mirrored() ? 1 - t.x1 : t.x2;
+    const bx = x + nx1 * w, by = y + t.y1 * h;
+    const bw = (nx2 - nx1) * w, bh = (t.y2 - t.y1) * h;
+    const color = colorFor(t.label);
+    ctx.globalAlpha = t.alpha;
     ctx.strokeStyle = color;
     ctx.strokeRect(bx, by, bw, bh);
-    const tag = `${d.label} ${Math.round(d.confidence * 100)}%`;
-    const tw = ctx.measureText(tag).width + 14, th = Math.max(22, overlay.width / 34);
+    // corner ticks make boxes read as viewfinder brackets
+    const tick = Math.min(18, bw / 4, bh / 4);
+    ctx.lineWidth = lw * 1.8;
+    ctx.beginPath();
+    for (const [cx, cy, dx, dy] of [[bx,by,1,1],[bx+bw,by,-1,1],[bx,by+bh,1,-1],[bx+bw,by+bh,-1,-1]]) {
+      ctx.moveTo(cx + dx * tick, cy); ctx.lineTo(cx, cy); ctx.lineTo(cx, cy + dy * tick);
+    }
+    ctx.stroke();
+    ctx.lineWidth = lw;
+    const tag = `${t.label} ${Math.round(t.conf * 100)}%`;
+    const tw = ctx.measureText(tag).width + 16, th = fontPx + 12;
     const ty = by - th < 0 ? by : by - th;
+    const tx = Math.min(bx - lw / 2, W - tw);
     ctx.fillStyle = color;
-    ctx.fillRect(bx - lw / 2, ty, tw, th);
+    ctx.fillRect(tx, ty, tw, th);
     ctx.fillStyle = "#101214";
     ctx.textBaseline = "middle";
-    ctx.fillText(tag, bx + 7, ty + th / 2 + 1);
+    ctx.fillText(tag, tx + 8, ty + th / 2 + 1);
   }
+  ctx.globalAlpha = 1;
 }
 function renderList() {
   const list = $("detection-list");
@@ -88,29 +166,39 @@ function renderList() {
   if (!byLabel.size) {
     list.innerHTML = `<li class="detection-empty">${mode === "idle"
       ? "Nothing tagged yet. Start the camera or upload a photo."
-      : "No objects above the confidence threshold. Try lowering it."}</li>`;
+      : "No objects above the confidence threshold. Try lowering it, or get closer with better light."}</li>`;
     return;
   }
   list.innerHTML = [...byLabel.entries()]
     .sort((a, b) => b[1].best - a[1].best)
     .map(([label, e]) => `<li>
       <span class="swatch" style="background:${colorFor(label)}"></span>
-      <span class="detection-label">${label}</span>
-      <span class="detection-n">×${e.n}</span>
-      <span class="detection-conf">${Math.round(e.best * 100)}%</span></li>`)
+      <span class="detection-main">
+        <span class="detection-top"><span class="detection-label">${label}</span>
+        <span class="detection-n">×${e.n}</span>
+        <span class="detection-conf">${Math.round(e.best * 100)}%</span></span>
+        <span class="conf-bar"><span style="width:${Math.round(e.best * 100)}%;background:${colorFor(label)}"></span></span>
+      </span></li>`)
     .join("");
 }
 function applyResult(data) {
   lastDetections = data.detections || [];
+  if (data.model) {
+    $("meta-model").textContent = data.model.replace(".pt", "").toUpperCase();
+    $("footer-model").textContent = data.model.replace(".pt", "").toUpperCase();
+  }
   $("hud-ms").textContent = `${Math.round(data.inference_ms)} ms`;
-  drawBoxes(); renderList(); setHud();
+  ingestDetections(lastDetections);
+  renderList(); setHud();
 }
 
 /* ---------- detection calls ---------- */
-async function detectBlob(blob) {
+async function detectBlob(blob, quality) {
   const form = new FormData();
   form.append("image", blob, "frame.jpg");
   form.append("conf", confInput.value / 100);
+  form.append("model", modelMode);
+  form.append("quality", quality); // live | photo
   const res = await fetch("/api/detect", { method: "POST", body: form });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Detection failed (${res.status}).`);
@@ -121,24 +209,26 @@ async function liveLoop() {
   if (!running) return;
   if (!inFlight && video.videoWidth) {
     inFlight = true;
-    const scale = Math.min(1, 640 / video.videoWidth);
+    // Cap the LONGEST side at 960: portrait frames used to shrink to an
+    // effective 360px wide, which starved the model of small objects.
+    const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
     grabCanvas.width = Math.round(video.videoWidth * scale);
     grabCanvas.height = Math.round(video.videoHeight * scale);
     grabCanvas.getContext("2d").drawImage(video, 0, 0, grabCanvas.width, grabCanvas.height);
     grabCanvas.toBlob(async (blob) => {
       try {
-        applyResult(await detectBlob(blob));
+        applyResult(await detectBlob(blob, "live"));
         showError("");
         const now = performance.now();
-        frameTimes = [...frameTimes.filter((t) => now - t < 2000), now];
-        $("hud-fps").textContent = `${(frameTimes.length / 2).toFixed(1)} FPS`;
+        frameTimes = [...frameTimes.filter((t) => now - t < 3000), now];
+        $("hud-fps").textContent = `${(frameTimes.length / 3).toFixed(1)} FPS`;
       } catch (err) {
         showError(`Detection error: ${err.message}`);
       } finally {
         inFlight = false;
         if (running) requestAnimationFrame(liveLoop);
       }
-    }, "image/jpeg", 0.72);
+    }, "image/jpeg", 0.82);
   } else {
     requestAnimationFrame(liveLoop);
   }
@@ -147,38 +237,82 @@ async function liveLoop() {
 /* ---------- camera ---------- */
 async function startCamera() {
   showError("");
+  let newStream;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "environment" },
+    newStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: facing },
+        width: { ideal: 1280 }, height: { ideal: 960 },
+      },
       audio: false,
     });
   } catch (err) {
     showError(err.name === "NotAllowedError"
       ? "Camera permission was blocked. Allow camera access in your browser, or upload a photo instead."
       : `Could not open the camera: ${err.message}. You can still upload a photo.`);
-    return;
+    return false;
   }
+  stream?.getTracks().forEach((t) => t.stop());
+  stream = newStream;
+  uploadImg.hidden = true;
+  video.hidden = false;
+  video.muted = true;
+  video.playsInline = true;
   video.srcObject = stream;
-  await video.play();
+  video.classList.toggle("mirrored", facing === "user");
+  await new Promise((resolve) => {
+    if (video.readyState >= 1) return resolve();
+    video.addEventListener("loadedmetadata", resolve, { once: true });
+    setTimeout(resolve, 1500);
+  });
+  fitStageToMedia(video.videoWidth, video.videoHeight);
+  try { await video.play(); } catch { /* autoplay attr + muted should cover it */ }
+  const wasRunning = running;
   mode = "live"; running = true;
-  uploadImg.hidden = true; video.hidden = false;
   stageEmpty.hidden = true; scanline.hidden = false;
+  $("stage-controls").hidden = false;
   btnToggle.textContent = "Stop camera";
-  btnToggle.disabled = false; btnCapture.disabled = false;
-  setHud(); liveLoop();
+  btnCapture.disabled = false;
+  setHud(); startDrawLoop();
+  if (!wasRunning) liveLoop();
+  return true;
 }
 function stopCamera() {
   running = false; mode = "idle";
   stream?.getTracks().forEach((t) => t.stop());
   stream = null; video.srcObject = null;
-  lastDetections = []; frameTimes = [];
+  lastDetections = []; tracks = []; frameTimes = [];
   $("hud-fps").textContent = "-- FPS"; $("hud-ms").textContent = "-- ms";
   stageEmpty.hidden = false; scanline.hidden = true;
+  $("stage-controls").hidden = true;
+  stage.style.aspectRatio = ""; stage.style.width = "";
+  stage.classList.remove("portrait");
   btnToggle.textContent = "Start camera"; btnCapture.disabled = true;
   drawBoxes(); renderList(); setHud();
 }
 btnToggle.addEventListener("click", () => (running ? stopCamera() : startCamera()));
 btnStartEmpty.addEventListener("click", startCamera);
+$("btn-stop").addEventListener("click", stopCamera);
+$("btn-flip").addEventListener("click", async () => {
+  const prev = facing;
+  facing = facing === "user" ? "environment" : "user";
+  if (!(await startCamera())) { facing = prev; }
+});
+
+/* ---------- model switch ---------- */
+function setModelMode(next) {
+  modelMode = next;
+  for (const m of ["fast", "accurate"]) {
+    const btn = $(`model-${m}`);
+    btn.classList.toggle("active", m === next);
+    btn.setAttribute("aria-pressed", m === next);
+  }
+  $("model-note").textContent = next === "accurate"
+    ? "Accurate uses the bigger YOLO11s model — sharper tags, slower frames."
+    : "Fast uses YOLO11n — quicker frames, weaker on small or far objects.";
+}
+$("model-fast").addEventListener("click", () => setModelMode("fast"));
+$("model-accurate").addEventListener("click", () => setModelMode("accurate"));
 
 /* ---------- upload mode ---------- */
 $("file-input").addEventListener("change", async (e) => {
@@ -191,18 +325,19 @@ $("file-input").addEventListener("change", async (e) => {
   await uploadImg.decode().catch(() => {});
   mode = "upload";
   video.hidden = true; uploadImg.hidden = false;
+  fitStageToMedia(uploadImg.naturalWidth, uploadImg.naturalHeight);
   stageEmpty.hidden = true; scanline.hidden = true;
   btnCapture.disabled = false;
   setHud();
   try {
-    applyResult(await detectBlob(file));
+    applyResult(await detectBlob(file, "photo"));
   } catch (err) {
     showError(`Detection error: ${err.message}`);
   }
 });
 
 /* ---------- capture ---------- */
-btnCapture.addEventListener("click", () => {
+function capture() {
   const src = mode === "upload" ? uploadImg : video;
   const mw = mode === "upload" ? uploadImg.naturalWidth : video.videoWidth;
   const mh = mode === "upload" ? uploadImg.naturalHeight : video.videoHeight;
@@ -210,11 +345,14 @@ btnCapture.addEventListener("click", () => {
   const c = document.createElement("canvas");
   c.width = mw; c.height = mh;
   const g = c.getContext("2d");
+  if (mirrored()) { g.translate(mw, 0); g.scale(-1, 1); }
   g.drawImage(src, 0, 0, mw, mh);
+  g.setTransform(1, 0, 0, 1, 0, 0);
   g.lineWidth = Math.max(3, mw / 320);
   g.font = `600 ${Math.max(16, mw / 44)}px "IBM Plex Mono", monospace`;
   for (const d of lastDetections) {
-    const bx = d.x1 * mw, by = d.y1 * mh, bw = (d.x2 - d.x1) * mw, bh = (d.y2 - d.y1) * mh;
+    const nx1 = mirrored() ? 1 - d.x2 : d.x1, nx2 = mirrored() ? 1 - d.x1 : d.x2;
+    const bx = nx1 * mw, by = d.y1 * mh, bw = (nx2 - nx1) * mw, bh = (d.y2 - d.y1) * mh;
     const color = colorFor(d.label);
     g.strokeStyle = color; g.strokeRect(bx, by, bw, bh);
     const tag = `${d.label} ${Math.round(d.confidence * 100)}%`;
@@ -241,20 +379,20 @@ btnCapture.addEventListener("click", () => {
     if (!captures) grid.innerHTML = `<p class="capture-empty">Screenshots you capture land here, boxes included.</p>`;
   });
   grid.prepend(fig);
-});
+  stage.classList.remove("flash"); void stage.offsetWidth; stage.classList.add("flash");
+}
+btnCapture.addEventListener("click", capture);
+$("btn-shutter").addEventListener("click", capture);
 
 /* ---------- misc ---------- */
 confInput.addEventListener("input", () => { confOut.textContent = `${confInput.value}%`; });
 window.addEventListener("resize", drawBoxes);
 
 async function init() {
-  // Guide (static groups; counts verified against /api/classes when backend is up)
   $("guide-groups").innerHTML = Object.entries(GROUPS).map(([name, items]) =>
     `<div class="guide-group"><h3>${name}</h3><ul>${[...new Set(items)].map((i) => `<li>${i}</li>`).join("")}</ul></div>`
   ).join("");
-  btnToggle.disabled = false;
-  // Poll health: on a cold boot the server downloads/loads the model in the
-  // background and reports "loading" — that's normal, not an error.
+  setModelMode("accurate");
   for (let attempt = 0; attempt < 40; attempt++) {
     try {
       const res = await fetch("/api/health");
@@ -283,5 +421,6 @@ async function init() {
     }
   }
   setHud();
+  if (new URLSearchParams(location.search).has("autostart")) startCamera();
 }
 init();

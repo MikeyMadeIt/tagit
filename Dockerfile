@@ -35,7 +35,8 @@ COPY --chown=user static ./static
 
 # NOTE: YOLO weights are NOT downloaded at build time. Render's build
 # environment failed that step (network restricted during build), which
-# killed the whole deploy. Instead app.py downloads yolo11n.pt (~6 MB)
+# killed the whole deploy. Instead app.py downloads the weights (YOLO11s ~19 MB default,
+# YOLO11n ~6 MB for Fast mode)
 # at runtime into TAGIT_MODEL_DIR (writable by user 1000) during the
 # warmup thread; /api/health reports "loading" until it's ready.
 

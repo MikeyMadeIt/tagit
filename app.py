@@ -6,11 +6,19 @@ Serves the frontend and a small JSON API:
   GET  /api/classes   -> the 80 COCO classes the model can spot
   POST /api/detect    -> image frame in, detections out
                          multipart file field "image", or JSON {"image": "<base64>"}
-                         optional "conf" threshold (0.05-0.95, default 0.35)
+                         optional "conf"    threshold (0.05-0.95, default 0.25)
+                         optional "model"   fast (YOLO11n) | accurate (YOLO11s)
+                         optional "quality" live | photo (photo = bigger imgsz)
+
+Only one model is kept in memory at a time (Render free tier is 512 MB;
+measured RSS ~345 MB with YOLO11n, ~415 MB with YOLO11s). Switching
+models unloads the previous one; first use of a model downloads its
+weights (~6 MB fast, ~19 MB accurate) in a background thread.
 
 Frames are processed in memory and never written to disk.
 """
 import base64
+import gc
 import os
 import threading
 import time
@@ -19,17 +27,26 @@ import cv2
 import numpy as np
 from flask import Flask, jsonify, render_template, request
 
-MODEL_NAME = os.environ.get("TAGIT_MODEL", "yolo11n.pt")
+MODELS = {"fast": "yolo11n.pt", "accurate": "yolo11s.pt"}
+DEFAULT_MODE = os.environ.get("TAGIT_MODEL_MODE", "accurate")
+if DEFAULT_MODE not in MODELS:
+    DEFAULT_MODE = "accurate"
+# Inference resolution (longest side, letterboxed). Portrait phone frames
+# used to be squeezed to an effective ~360px wide; 768 keeps small objects.
+IMGSZ = {("fast", "live"): 640, ("accurate", "live"): 768,
+         ("fast", "photo"): 768, ("accurate", "photo"): 960}
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB per frame, plenty for webcam JPEGs
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_BYTES
 
 _model = None
-_model_lock = threading.Lock()  # serializes inference
-_load_lock = threading.Lock()  # guards load-state transitions
+_model_mode = None        # which mode _model currently is
+_model_lock = threading.Lock()  # serializes inference + model swaps
+_load_lock = threading.Lock()   # guards load-state transitions
 _model_error = None
 _model_state = "not_loaded"  # not_loaded | loading | ready | error
+_loading_mode = None
 _model_ready = threading.Event()
 
 
@@ -37,15 +54,9 @@ class ModelNotReady(Exception):
     """Model is still downloading/loading; caller should retry shortly."""
 
 
-def _model_path():
-    """Where weights live. Must be writable by the (non-root) server user.
-
-    TAGIT_MODEL may be a plain name (yolo11n.pt) or a path. Plain names go
-    into TAGIT_MODEL_DIR (Docker sets it under the app dir, owned by
-    user 1000), else the current directory, else /tmp.
-    """
-    if os.path.dirname(MODEL_NAME):
-        return MODEL_NAME
+def _model_path(mode):
+    """Where weights live. Must be writable by the (non-root) server user."""
+    name = MODELS[mode]
     candidates = [os.environ.get("TAGIT_MODEL_DIR"), os.getcwd(), "/tmp/tagit-models"]
     for directory in candidates:
         if not directory:
@@ -53,27 +64,34 @@ def _model_path():
         try:
             os.makedirs(directory, exist_ok=True)
             if os.access(directory, os.W_OK):
-                return os.path.join(directory, MODEL_NAME)
+                return os.path.join(directory, name)
         except OSError:
             continue
-    return MODEL_NAME
+    return name
 
 
-def _load_model():
-    """Download (first run, ~6 MB) + load YOLO. Runs in a background thread."""
-    global _model, _model_error, _model_state
+def _load_model(mode):
+    """Download (first use) + load YOLO for `mode`. Background thread.
+
+    Caller must hold _model_lock via ensure_model_loading's swap protocol:
+    we unload the previous model first so two models never sit in RAM.
+    """
+    global _model, _model_mode, _model_error, _model_state
     try:
         import torch
         from ultralytics import YOLO
 
-        # Small free-tier CPUs: cap threads to avoid oversubscription
-        # and memory spikes (inference is serialized anyway).
         torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
-        model = YOLO(_model_path())  # downloads weights here if missing
-        # Warm up so the first real frame isn't the slow one.
-        model.predict(np.zeros((64, 64, 3), dtype=np.uint8), verbose=False)
-        _model = model
+        with _model_lock:  # wait for in-flight inference, block new ones
+            _model = None
+            _model_mode = None
+            gc.collect()
+            model = YOLO(_model_path(mode))  # downloads weights here if missing
+            model.predict(np.zeros((64, 64, 3), dtype=np.uint8), verbose=False)
+            _model = model
+            _model_mode = mode
         _model_state = "ready"
+        _model_error = None
     except Exception as exc:  # keep server up, report via /api/health
         _model_error = f"{type(exc).__name__}: {exc}"
         _model_state = "error"
@@ -81,31 +99,34 @@ def _load_model():
         _model_ready.set()
 
 
-def ensure_model_loading():
-    """Start the background load once; safe to call from any request."""
-    global _model_state
+def ensure_model_loading(mode=DEFAULT_MODE):
+    """Start loading `mode` if it isn't the loaded/loading one."""
+    global _model_state, _loading_mode
     with _load_lock:
-        if _model_state in ("loading", "ready"):
+        if _model_state == "ready" and _model_mode == mode:
+            return
+        if _model_state == "loading" and _loading_mode == mode:
             return
         _model_state = "loading"
+        _loading_mode = mode
         _model_ready.clear()
-        threading.Thread(target=_load_model, daemon=True).start()
+        threading.Thread(target=_load_model, args=(mode,), daemon=True).start()
 
 
-def get_model(wait_seconds=0):
-    """Return the loaded model, optionally waiting for the download/load.
+def get_model(mode=DEFAULT_MODE, wait_seconds=0):
+    """Return the loaded model for `mode`, optionally waiting for load.
 
     Raises ModelNotReady if still loading after the wait, or RuntimeError
     if loading failed.
     """
-    ensure_model_loading()
-    if _model_state != "ready" and wait_seconds > 0:
+    ensure_model_loading(mode)
+    if not (_model_state == "ready" and _model_mode == mode) and wait_seconds > 0:
         _model_ready.wait(wait_seconds)
-    if _model_state == "ready":
+    if _model_state == "ready" and _model_mode == mode:
         return _model
     if _model_state == "error":
         raise RuntimeError(_model_error or "Model failed to load.")
-    raise ModelNotReady("Model is still loading (first boot downloads the YOLO weights).")
+    raise ModelNotReady("Model is still loading (first use downloads the YOLO weights).")
 
 
 @app.get("/")
@@ -118,23 +139,29 @@ def health():
     # Non-blocking: hosts (Render) health-check this during boot, while the
     # weights may still be downloading. Report "loading" honestly with 200
     # so the service counts as up; only a real load failure is a 503.
-    ensure_model_loading()
+    # Don't force the default mode here: if the user switched to Fast,
+    # a health poll must not swap the model back underneath them.
+    ensure_model_loading(_model_mode or _loading_mode or DEFAULT_MODE)
+    mode = _model_mode or _loading_mode or DEFAULT_MODE
     if _model_state == "ready":
         return jsonify(
             status="ok",
-            model=MODEL_NAME,
+            model=MODELS[mode],
+            mode=mode,
             classes=len(_model.names),
             device=str(_model.device),
         )
     if _model_state == "error":
-        return jsonify(status="model_error", model=MODEL_NAME, error=_model_error), 503
-    return jsonify(status="loading", model=MODEL_NAME, classes=None, device=None)
+        return jsonify(status="model_error", model=MODELS[mode], mode=mode,
+                       error=_model_error), 503
+    return jsonify(status="loading", model=MODELS[mode], mode=mode,
+                   classes=None, device=None)
 
 
 @app.get("/api/classes")
 def classes():
     try:
-        model = get_model(wait_seconds=30)
+        model = get_model(_model_mode or _loading_mode or DEFAULT_MODE, wait_seconds=30)
     except ModelNotReady as exc:
         return jsonify(error=str(exc), retry=True), 503
     except Exception:
@@ -144,12 +171,13 @@ def classes():
 
 
 def _decode_frame():
-    """Return (bgr_image, conf) from multipart or base64 JSON, or raise ValueError."""
-    conf = 0.35
-    raw = None
+    """Return (bgr_image, conf, mode, quality) or raise ValueError."""
+    conf, mode, quality, raw = 0.25, DEFAULT_MODE, "live", None
     if request.files.get("image"):
         raw = request.files["image"].read()
         conf = float(request.form.get("conf", conf))
+        mode = request.form.get("model", mode)
+        quality = request.form.get("quality", quality)
     elif request.is_json:
         payload = request.get_json(silent=True) or {}
         data = payload.get("image", "")
@@ -157,6 +185,12 @@ def _decode_frame():
             data = data.split(",", 1)[1]
         raw = base64.b64decode(data, validate=False) if data else None
         conf = float(payload.get("conf", conf))
+        mode = payload.get("model", mode)
+        quality = payload.get("quality", quality)
+    if mode not in MODELS:
+        mode = DEFAULT_MODE
+    if quality not in ("live", "photo"):
+        quality = "live"
     if not raw:
         raise ValueError("No image supplied (multipart field 'image' or JSON {'image': base64}).")
     if len(raw) > MAX_IMAGE_BYTES:
@@ -164,28 +198,33 @@ def _decode_frame():
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         raise ValueError("Could not decode image.")
-    return img, min(max(conf, 0.05), 0.95)
+    return img, min(max(conf, 0.05), 0.95), mode, quality
 
 
 @app.post("/api/detect")
 def detect():
     try:
-        img, conf = _decode_frame()
+        img, conf, mode, quality = _decode_frame()
     except (ValueError, TypeError) as exc:
         return jsonify(error=str(exc)), 400
     try:
-        # First frame after a cold boot may wait for the weights download.
-        model = get_model(wait_seconds=90)
+        # First frame after a cold boot / model switch may wait for download.
+        model = get_model(mode, wait_seconds=90)
     except ModelNotReady as exc:
         return jsonify(error=f"{exc} Try again in a few seconds.", retry=True), 503
     except Exception:
         return jsonify(error="Model unavailable", detail=_model_error), 503
 
     h, w = img.shape[:2]
+    imgsz = IMGSZ[(mode, quality)]
     start = time.perf_counter()
     # Ultralytics models aren't documented thread-safe; serialize inference.
+    # Re-check identity under the lock in case a swap raced us.
     with _model_lock:
-        result = model.predict(img, conf=conf, verbose=False)[0]
+        if _model is not model:
+            return jsonify(error="Model is switching, retry.", retry=True), 503
+        result = model.predict(img, conf=conf, imgsz=imgsz, iou=0.5,
+                               max_det=60, verbose=False)[0]
     inference_ms = round((time.perf_counter() - start) * 1000, 1)
 
     detections = []
@@ -206,7 +245,9 @@ def detect():
         detections=detections,
         inference_ms=inference_ms,
         image={"width": w, "height": h},
-        model=MODEL_NAME,
+        model=MODELS[mode],
+        mode=mode,
+        imgsz=imgsz,
     )
 
 
@@ -215,17 +256,14 @@ def too_large(_):
     return jsonify(error="Image too large (max 8 MB)."), 413
 
 
-# In production (Docker/Render) TAGIT_WARMUP=1 downloads + loads the model
-# at boot in the background so the first visitor doesn't wait for it.
-# Locally it stays lazy (first request triggers the same background load).
+# In production (Docker/Render) TAGIT_WARMUP=1 downloads + loads the default
+# model at boot in the background so the first visitor doesn't wait for it.
 if os.environ.get("TAGIT_WARMUP") == "1":
     ensure_model_loading()
 
 
 if __name__ == "__main__":
-    # Local default stays 5000 on localhost. When a host sets PORT
-    # (Dockerfile sets 7860), bind all interfaces so it's reachable.
     port = int(os.environ.get("PORT", "5000"))
     host = "0.0.0.0" if "PORT" in os.environ else "127.0.0.1"
-    print(f"Tagit running at http://{host}:{port}  (model: {MODEL_NAME})")
+    print(f"Tagit running at http://{host}:{port}  (default model: {MODELS[DEFAULT_MODE]})")
     app.run(host=host, port=port, threaded=True)

@@ -34,7 +34,7 @@ First run downloads the YOLO11n weights (~6 MB) automatically.
 | `GET /` | Web UI |
 | `GET /api/health` | Model name, class count, device |
 | `GET /api/classes` | The 80 COCO classes Tagit can spot |
-| `POST /api/detect` | Image in (multipart field `image`, or JSON `{"image": "<base64>"}`), detections out. Optional `conf` threshold (0.05–0.95). |
+| `POST /api/detect` | Image in (multipart field `image`, or JSON `{"image": "<base64>"}`), detections out. Optional `conf` (0.05–0.95, default 0.25), `model` (`fast`|`accurate`), `quality` (`live`|`photo`). |
 
 Response:
 
@@ -45,7 +45,9 @@ Response:
   ],
   "inference_ms": 84.2,
   "image": {"width": 640, "height": 360},
-  "model": "yolo11n.pt"
+  "model": "yolo11s.pt",
+  "mode": "accurate",
+  "imgsz": 768
 }
 ```
 
@@ -54,15 +56,18 @@ any display size.
 
 ## Notes
 
-- **Model:** YOLO11n (nano) via Ultralytics, pretrained on COCO — 80
-  everyday object classes. Swap models with `TAGIT_MODEL=yolo11s.pt python app.py`
-  (bigger = more accurate, slower).
+- **Models:** YOLO11s (**Accurate**, default) and YOLO11n (**Fast**) via
+  Ultralytics, pretrained on COCO — 80 everyday object classes. Switch in
+  the UI; only one model is kept in memory at a time. Default mode via
+  `TAGIT_MODEL_MODE=fast|accurate`.
 - **Privacy:** frames are processed in memory on the server and never
   written to disk. Captures stay in your browser until you download them.
 - **License heads-up:** Ultralytics YOLO is **AGPL-3.0**. Fine for
   personal and open-source use; a closed-source commercial deployment
   would need an Ultralytics enterprise license or a different model/runtime.
-- **Performance:** on a laptop CPU expect roughly 5–15 detections/sec at
-  640px-wide frames — smooth enough to feel real-time. A GPU makes it fly.
+- **Performance:** frames are sent at up to 960px on the longest side.
+  On a small free-tier CPU, Accurate runs around 1 detection/sec (boxes
+  are smoothed between frames); Fast is roughly 2–3x quicker. A laptop
+  CPU is much faster, a GPU makes it fly.
 
 Built by Michael.
