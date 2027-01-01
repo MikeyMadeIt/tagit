@@ -129,9 +129,20 @@ def get_model(mode=DEFAULT_MODE, wait_seconds=0):
     raise ModelNotReady("Model is still loading (first use downloads the YOLO weights).")
 
 
+PAGES = {"detect": "/", "guide": "/guide", "about": "/about",
+         "privacy": "/privacy", "terms": "/terms"}
+
+
 @app.get("/")
+@app.get("/guide")
+@app.get("/about")
+@app.get("/privacy")
+@app.get("/terms")
 def index():
-    return render_template("index.html")
+    # One template, client-side page switching with real URLs:
+    # deep links and the back button work, camera stops off-Detect.
+    page = request.path.strip("/") or "detect"
+    return render_template("index.html", page=page)
 
 
 @app.get("/api/health")
@@ -223,8 +234,12 @@ def detect():
     with _model_lock:
         if _model is not model:
             return jsonify(error="Model is switching, retry.", retry=True), 503
+        # Photo + Accurate gets test-time augmentation: bench showed
+        # bus 0.80->0.93 and tie 0.42->0.76 for ~3x latency, fine for a
+        # one-off photo, too slow for live frames.
         result = model.predict(img, conf=conf, imgsz=imgsz, iou=0.5,
-                               max_det=60, verbose=False)[0]
+                               max_det=60, verbose=False,
+                               augment=(quality == "photo" and mode == "accurate"))[0]
     inference_ms = round((time.perf_counter() - start) * 1000, 1)
 
     detections = []
@@ -241,6 +256,25 @@ def detect():
             }
         )
     detections.sort(key=lambda d: d["confidence"], reverse=True)
+    # Drop near-duplicate same-label boxes (TTA can emit twins);
+    # keeps labels stable and the list honest.
+    kept = []
+    for d in detections:
+        dup = False
+        for k in kept:
+            if k["label"] != d["label"]:
+                continue
+            ix = max(0.0, min(k["x2"], d["x2"]) - max(k["x1"], d["x1"]))
+            iy = max(0.0, min(k["y2"], d["y2"]) - max(k["y1"], d["y1"]))
+            inter = ix * iy
+            union = ((k["x2"]-k["x1"])*(k["y2"]-k["y1"]) +
+                     (d["x2"]-d["x1"])*(d["y2"]-d["y1"]) - inter)
+            if union > 0 and inter / union > 0.7:
+                dup = True
+                break
+        if not dup:
+            kept.append(d)
+    detections = kept
     return jsonify(
         detections=detections,
         inference_ms=inference_ms,

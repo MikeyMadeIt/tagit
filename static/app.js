@@ -20,11 +20,11 @@ const GROUPS = {
 };
 
 let stream = null, running = false, inFlight = false, mode = "idle"; // idle | live | upload
-let facing = "user";           // front camera first: he wants to see himself
-let modelMode = "accurate";    // fast = YOLO11n, accurate = YOLO11s
+let facing = localStorage.getItem("tagit-facing") === "environment" ? "environment" : "user";           // front camera first: he wants to see himself
+let modelMode = localStorage.getItem("tagit-model") === "fast" ? "fast" : "accurate";    // fast = YOLO11n, accurate = YOLO11s
 let lastDetections = [], frameTimes = [], captures = 0;
 let tracks = [];               // smoothed boxes: {label,conf,x1,y1,x2,y2,tx1..,alpha,seen}
-let rafId = null;
+let rafId = null, latencyEma = 700; // adaptive frame cap input
 
 const mirrored = () => mode === "live" && facing === "user";
 
@@ -93,14 +93,17 @@ function ingestDetections(dets) {
       if (v > bestIou) { bestIou = v; best = t; }
     }
     if (best) {
+      const dt = Math.max(1, now - best.seen) / 1000;
+      best.vx = ((d.x1 + d.x2) / 2 - (best.tx1 + best.tx2) / 2) / dt;
+      best.vy = ((d.y1 + d.y2) / 2 - (best.ty1 + best.ty2) / 2) / dt;
       Object.assign(best, { tx1: d.x1, ty1: d.y1, tx2: d.x2, ty2: d.y2,
-                            tconf: d.confidence, seen: now });
+                            tconf: d.confidence, seen: now, hits: (best.hits || 1) + 1 });
       used.add(best);
     } else {
       const t = { label: d.label, conf: d.confidence, tconf: d.confidence,
                   x1: d.x1, y1: d.y1, x2: d.x2, y2: d.y2,
                   tx1: d.x1, ty1: d.y1, tx2: d.x2, ty2: d.y2,
-                  alpha: 0, seen: now };
+                  alpha: 0, seen: now, vx: 0, vy: 0, hits: 1 };
       tracks.push(t); used.add(t);
     }
   }
@@ -114,7 +117,13 @@ function startDrawLoop() {
     for (const t of tracks) {
       const fresh = mode === "upload" || now - t.seen < 1600; // photo boxes persist
       t.alpha += ((fresh ? 1 : 0) - t.alpha) * 0.18;
-      for (const k of ["x1","y1","x2","y2"]) t[k] += (t["t"+k] - t[k]) * 0.35;
+      // Lead the subject a little using measured velocity (capped), so
+      // boxes don't trail behind at ~1 FPS. Only for confirmed tracks.
+      const lead = mode === "live" && t.hits >= 2 ? Math.min(0.45, (now - t.seen) / 1000) : 0;
+      const px = Math.max(-0.06, Math.min(0.06, (t.vx || 0) * lead));
+      const py = Math.max(-0.06, Math.min(0.06, (t.vy || 0) * lead));
+      t.x1 += (t.tx1 + px - t.x1) * 0.35; t.x2 += (t.tx2 + px - t.x2) * 0.35;
+      t.y1 += (t.ty1 + py - t.y1) * 0.35; t.y2 += (t.ty2 + py - t.y2) * 0.35;
       t.conf += (t.tconf - t.conf) * 0.35;
       if (t.alpha > 0.02) alive = true;
     }
@@ -227,13 +236,16 @@ async function liveLoop() {
     inFlight = true;
     // Cap the LONGEST side at 1280 (bench: +conf vs 960, no latency cost
     // at imgsz 640). Portrait frames used to shrink to ~360px wide.
-    const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+    const cap = latencyEma > 1600 ? 832 : latencyEma > 1000 ? 1024 : 1280;
+    const scale = Math.min(1, cap / Math.max(video.videoWidth, video.videoHeight));
     grabCanvas.width = Math.round(video.videoWidth * scale);
     grabCanvas.height = Math.round(video.videoHeight * scale);
     grabCanvas.getContext("2d").drawImage(video, 0, 0, grabCanvas.width, grabCanvas.height);
     grabCanvas.toBlob(async (blob) => {
       try {
-        applyResult(await detectBlob(blob, "live"));
+        const result = await detectBlob(blob, "live");
+        latencyEma = latencyEma * 0.65 + result.inference_ms * 0.35;
+        applyResult(result);
         showError("");
         const now = performance.now();
         frameTimes = [...frameTimes.filter((t) => now - t < 3000), now];
@@ -244,7 +256,7 @@ async function liveLoop() {
         inFlight = false;
         if (running) requestAnimationFrame(liveLoop);
       }
-    }, "image/jpeg", 0.88);
+    }, "image/jpeg", latencyEma > 1600 ? 0.8 : 0.88);
   } else {
     requestAnimationFrame(liveLoop);
   }
@@ -358,6 +370,7 @@ async function startCamera(target = facing, { isFlip = false } = {}) {
   }
   stream = opened.stream;
   facing = opened.facing;
+  localStorage.setItem("tagit-facing", facing);
   uploadImg.hidden = true;
   video.hidden = false;
   video.muted = true;
@@ -410,6 +423,7 @@ $("btn-flip").addEventListener("click", () =>
 /* ---------- model switch ---------- */
 function setModelMode(next) {
   modelMode = next;
+  localStorage.setItem("tagit-model", next);
   for (const m of ["fast", "accurate"]) {
     const btn = $(`model-${m}`);
     btn.classList.toggle("active", m === next);
@@ -437,6 +451,8 @@ $("file-input").addEventListener("change", async (e) => {
   stageEmpty.hidden = true; scanline.hidden = true;
   btnCapture.disabled = false;
   setHud();
+  $("hud-mode").textContent = "ANALYZING…";
+  showToast(modelMode === "accurate" ? "Analyzing photo — Accurate takes a few seconds…" : "Analyzing photo…");
   try {
     applyResult(await detectBlob(file, "photo"));
   } catch (err) {
@@ -498,7 +514,9 @@ function syncConf() {
   const pct = ((confInput.value - confInput.min) / (confInput.max - confInput.min)) * 100;
   confInput.style.setProperty("--fill", `${pct}%`);
 }
-confInput.addEventListener("input", syncConf);
+confInput.addEventListener("input", () => { syncConf(); localStorage.setItem("tagit-conf", confInput.value); });
+const savedConf = Number(localStorage.getItem("tagit-conf"));
+if (savedConf >= 5 && savedConf <= 95) confInput.value = savedConf;
 syncConf();
 window.addEventListener("resize", drawBoxes);
 
@@ -506,7 +524,7 @@ async function init() {
   $("guide-groups").innerHTML = Object.entries(GROUPS).map(([name, items]) =>
     `<div class="guide-group"><h3>${name}</h3><ul>${[...new Set(items)].map((i) => `<li>${i}</li>`).join("")}</ul></div>`
   ).join("");
-  setModelMode("accurate");
+  setModelMode(modelMode);
   for (let attempt = 0; attempt < 40; attempt++) {
     try {
       const res = await fetch("/api/health");
@@ -540,3 +558,61 @@ async function init() {
 init();
 
 window.__tagit = { cameraAttempts, openCameraStream, trackFacing };
+
+/* ---------- theme ---------- */
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem("tagit-theme", theme);
+  document.querySelector('meta[name="theme-color"]')
+    ?.setAttribute("content", theme === "dark" ? "#0d0f10" : "#f3efe6");
+}
+$("theme-toggle").addEventListener("click", () =>
+  setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+setTheme(document.documentElement.dataset.theme || "light");
+
+/* ---------- pages: real URLs, back button, camera stops off-Detect ---------- */
+const ROUTES = { detect: "/", guide: "/guide", about: "/about", privacy: "/privacy", terms: "/terms" };
+const TITLES = { detect: "Tagit — point your camera, name the thing", guide: "Guide · Tagit",
+  about: "About · Tagit", privacy: "Privacy · Tagit", terms: "Terms · Tagit" };
+let currentPage = "detect";
+function showPage(page, { push = false } = {}) {
+  if (!ROUTES[page]) page = "detect";
+  if (page !== "detect" && running) stopCamera();
+  currentPage = page;
+  document.querySelectorAll("[data-page]").forEach((el) => { el.hidden = el.dataset.page !== page; });
+  document.querySelectorAll("[data-route]").forEach((a) => {
+    const active = a.dataset.route === page;
+    a.classList.toggle("active", active);
+    if (active) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  });
+  document.title = TITLES[page];
+  if (push && location.pathname !== ROUTES[page]) history.pushState({ page }, "", ROUTES[page]);
+  window.scrollTo({ top: 0, behavior: "instant" });
+  if (page === "detect") drawBoxes();
+}
+document.addEventListener("click", (e) => {
+  const link = e.target.closest("[data-route]");
+  if (!link) return;
+  e.preventDefault();
+  showPage(link.dataset.route, { push: true });
+});
+window.addEventListener("popstate", () => {
+  const page = Object.keys(ROUTES).find((k) => ROUTES[k] === location.pathname) || "detect";
+  showPage(page);
+});
+showPage(document.body.dataset.initialPage ||
+  Object.keys(ROUTES).find((k) => ROUTES[k] === location.pathname) || "detect");
+
+/* ---------- keyboard shortcuts (desktop) ---------- */
+document.addEventListener("keydown", (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+  const key = e.key.toLowerCase();
+  if (key === "t") setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+  else if (["1","2","3","4","5"].includes(key)) showPage(Object.keys(ROUTES)[Number(key) - 1], { push: true });
+  else if (currentPage !== "detect") return;
+  else if (key === " " && tag !== "BUTTON") { e.preventDefault(); running ? stopCamera() : startCamera(facing); }
+  else if (key === "c" && !btnCapture.disabled) capture();
+  else if (key === "f" && running) startCamera(facing === "user" ? "environment" : "user", { isFlip: true });
+});
