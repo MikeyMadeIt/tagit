@@ -269,3 +269,39 @@ input[type=range]{accent-color:var(--signal);width:152px;height:44px;cursor:poin
   *,*::before,*::after{animation-duration:.001s!important;transition-duration:.001s!important}
   html{scroll-behavior:auto}.scanline{display:none}
 }
+
+/* ---------- round 3: controls + screen ---------- */
+.btn svg{flex:none;margin-right:8px}
+.btn{min-height:50px;font-size:15.5px}
+.model-switch button{min-height:44px;font-size:15px;padding:0 20px}
+input[type=range]{-webkit-appearance:none;appearance:none;height:44px;background:transparent}
+input[type=range]::-webkit-slider-runnable-track{height:8px;border-radius:99px;
+  background:linear-gradient(90deg,var(--signal) var(--fill,22%),#e3dac6 var(--fill,22%))}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:30px;height:30px;border-radius:50%;
+  background:var(--signal);border:3.5px solid #fff;margin-top:-11px;cursor:pointer;
+  box-shadow:0 3px 10px rgba(23,25,28,.35)}
+input[type=range]::-moz-range-track{height:8px;border-radius:99px;background:#e3dac6}
+input[type=range]::-moz-range-progress{height:8px;border-radius:99px;background:var(--signal)}
+input[type=range]::-moz-range-thumb{width:24px;height:24px;border-radius:50%;
+  background:var(--signal);border:3.5px solid #fff;cursor:pointer;box-shadow:0 3px 10px rgba(23,25,28,.35)}
+@media (max-width:640px){
+  /* near full-bleed stage: camera is the product */
+  .layout{padding:10px 10px 6px;gap:14px}
+  .stage{border-radius:16px;max-height:76dvh}
+  .stage.portrait{width:min(100%,calc(76dvh * .75))}
+  .transport{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:12px}
+  .transport .btn{min-height:54px;width:100%;padding:10px 8px}
+  .transport .model-switch{grid-column:1/-1}
+  .transport .model-switch button{flex:1;min-height:50px}
+  .conf-control{grid-column:1/-1;width:100%;margin:0}
+  .conf-control input[type=range]{flex:1;width:auto}
+  .ctl-btn{width:58px;height:58px}
+  .shutter{width:74px;height:74px}
+  .stage-controls{gap:40px;bottom:20px}
+  .guide{padding-left:10px;padding-right:10px}
+  .footer{padding-left:16px;padding-right:16px}
+}
+@media (max-width:640px){
+  .stage:has(.stage-empty:not([hidden])){aspect-ratio:auto;min-height:500px}
+  .transport label.btn{grid-column:1/-1}
+}

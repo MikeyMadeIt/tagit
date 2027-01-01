@@ -225,9 +225,9 @@ async function liveLoop() {
   if (!running) return;
   if (!inFlight && video.videoWidth) {
     inFlight = true;
-    // Cap the LONGEST side at 960: portrait frames used to shrink to an
-    // effective 360px wide, which starved the model of small objects.
-    const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight));
+    // Cap the LONGEST side at 1280 (bench: +conf vs 960, no latency cost
+    // at imgsz 640). Portrait frames used to shrink to ~360px wide.
+    const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
     grabCanvas.width = Math.round(video.videoWidth * scale);
     grabCanvas.height = Math.round(video.videoHeight * scale);
     grabCanvas.getContext("2d").drawImage(video, 0, 0, grabCanvas.width, grabCanvas.height);
@@ -244,7 +244,7 @@ async function liveLoop() {
         inFlight = false;
         if (running) requestAnimationFrame(liveLoop);
       }
-    }, "image/jpeg", 0.82);
+    }, "image/jpeg", 0.88);
   } else {
     requestAnimationFrame(liveLoop);
   }
@@ -350,7 +350,7 @@ async function startCamera(target = facing, { isFlip = false } = {}) {
       showError(err.name === "NotAllowedError"
         ? "Camera permission was blocked. Allow camera access in your browser, or upload a photo instead."
         : `Could not open the camera: ${err.message}. You can still upload a photo.`);
-      if (wasLive) { running = false; mode = "idle"; stageEmpty.hidden = false; $("stage-controls").hidden = true; btnToggle.textContent = "Start camera"; }
+      if (wasLive) { running = false; mode = "idle"; stageEmpty.hidden = false; $("stage-controls").hidden = true; $("btn-toggle-label").textContent = "Start camera"; }
       flipBtn.classList.remove("loading"); flipBtn.disabled = false;
       cameraBusy = false;
       return false;
@@ -376,7 +376,7 @@ async function startCamera(target = facing, { isFlip = false } = {}) {
   tracks = []; lastDetections = []; lastListSig = "";
   stageEmpty.hidden = true; scanline.hidden = false;
   $("stage-controls").hidden = false;
-  btnToggle.textContent = "Stop camera";
+  $("btn-toggle-label").textContent = "Stop camera";
   btnCapture.disabled = false;
   if (isFlip) {
     stage.classList.remove("flip-anim"); void stage.offsetWidth; stage.classList.add("flip-anim");
@@ -398,7 +398,7 @@ function stopCamera() {
   $("stage-controls").hidden = true;
   stage.style.aspectRatio = ""; stage.style.width = "";
   stage.classList.remove("portrait");
-  btnToggle.textContent = "Start camera"; btnCapture.disabled = true;
+  $("btn-toggle-label").textContent = "Start camera"; btnCapture.disabled = true;
   drawBoxes(); renderList(); setHud();
 }
 btnToggle.addEventListener("click", () => (running ? stopCamera() : startCamera(facing)));
@@ -493,7 +493,13 @@ btnCapture.addEventListener("click", capture);
 $("btn-shutter").addEventListener("click", capture);
 
 /* ---------- misc ---------- */
-confInput.addEventListener("input", () => { confOut.textContent = `${confInput.value}%`; });
+function syncConf() {
+  confOut.textContent = `${confInput.value}%`;
+  const pct = ((confInput.value - confInput.min) / (confInput.max - confInput.min)) * 100;
+  confInput.style.setProperty("--fill", `${pct}%`);
+}
+confInput.addEventListener("input", syncConf);
+syncConf();
 window.addEventListener("resize", drawBoxes);
 
 async function init() {

@@ -7,7 +7,7 @@
 <meta name="description" content="Real-time object detection in your browser. Webcam in, labeled bounding boxes out. Flask + OpenCV + YOLO.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;900&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/style.css?v=3">
+<link rel="stylesheet" href="/static/style.css?v=4">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='26' height='26' fill='none' stroke='%23ff4d2e' stroke-width='4'/%3E%3Ccircle cx='16' cy='16' r='4' fill='%23ff4d2e'/%3E%3C/svg%3E">
 </head>
 <body>
@@ -64,9 +64,9 @@
     </div>
 
     <div class="transport">
-      <button class="btn btn-primary" id="btn-toggle">Start camera</button>
-      <button class="btn" id="btn-capture" disabled>Capture</button>
-      <label class="btn" for="file-input">Upload photo</label>
+      <button class="btn btn-primary" id="btn-toggle"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg><span id="btn-toggle-label">Start camera</span></button>
+      <button class="btn" id="btn-capture" disabled><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/></svg>Capture</button>
+      <label class="btn" for="file-input"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>Upload photo</label>
       <input type="file" id="file-input" accept="image/*" hidden>
       <div class="model-switch" role="group" aria-label="Detection model">
         <button type="button" id="model-fast" aria-pressed="false">Fast</button>
@@ -118,6 +118,6 @@
   <p class="footer-mono">BUILT BY MICHAEL · <span id="footer-model">YOLO</span></p>
 </footer>
 
-<script src="/static/app.js?v=3"></script>
+<script src="/static/app.js?v=4"></script>
 </body>
 </html>
