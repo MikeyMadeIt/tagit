@@ -10,14 +10,22 @@ Serves the frontend and a small JSON API:
                          optional "model"   fast (YOLO11n) | accurate (YOLO11s)
                          optional "quality" live | photo (photo = bigger imgsz)
 
-Only one model is kept in memory at a time (Render free tier is 512 MB;
-measured RSS ~345 MB with YOLO11n, ~415 MB with YOLO11s). Switching
-models unloads the previous one; first use of a model downloads its
-weights (~6 MB fast, ~19 MB accurate) in a background thread.
+Only one model is kept in memory at a time (Render free tier is 512 MB).
+Local profiling (2027-01-01): fast live peak ~273 MB, accurate live
+~353 MB, accurate photo at imgsz 960 + TTA ~405 MB — and RSS does NOT
+return to the OS after unloading (allocator arenas), so a model swap or
+a second concurrent frame on top of that peak OOM-killed the worker
+(Render 502s). Defenses: server-side frame downscale before inference,
+smaller photo imgsz, no held model references across swaps, malloc_trim
+after swaps/photo inference, 2 torch threads, serialized inference with
+a bounded wait (503 JSON instead of a crash), and client-side photo
+downscale. Switching models unloads the previous one; first use of a
+model downloads its weights (~6 MB fast, ~19 MB accurate).
 
 Frames are processed in memory and never written to disk.
 """
 import base64
+import ctypes
 import gc
 import os
 import threading
@@ -27,15 +35,35 @@ import cv2
 import numpy as np
 from flask import Flask, jsonify, render_template, request
 
+cv2.setNumThreads(1)  # decode/resize don't need thread arenas on 512 MB
+
 MODELS = {"fast": "yolo11n.pt", "accurate": "yolo11s.pt"}
 DEFAULT_MODE = os.environ.get("TAGIT_MODEL_MODE", "accurate")
 if DEFAULT_MODE not in MODELS:
     DEFAULT_MODE = "accurate"
-# Inference resolution (longest side, letterboxed). Portrait phone frames
-# used to be squeezed to an effective ~360px wide; 768 keeps small objects.
+# Inference resolution (longest side, letterboxed). Photo Accurate used
+# 960 + TTA; that peaked ~405 MB locally and OOM-killed Render's 512 MB
+# worker once arenas/concurrency stacked on top. Fresh-process bench:
+# 640+TTA peak 334 MB with the BEST accuracy (bus .93, tie .79, no
+# duplicate ties) vs 768 no-TTA 333 MB (bus .91, tie .66 + dupes).
 IMGSZ = {("fast", "live"): 640, ("accurate", "live"): 640,
-         ("fast", "photo"): 768, ("accurate", "photo"): 960}
+         ("fast", "photo"): 768, ("accurate", "photo"): 640}
+# Server-side cap on decoded frame size (longest side) BEFORE inference,
+# so a full-res phone photo can't blow up decode/letterbox memory.
+FRAME_CAP = {"live": 1024, "photo": 1280}
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB per frame, plenty for webcam JPEGs
+# COCO class names are identical for both models; cache them so health/
+# classes never need to hold a model reference across a swap.
+CLASS_NAMES = None
+
+
+def _trim_memory():
+    """Return freed allocator arenas to the OS (RSS otherwise never drops)."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_IMAGE_BYTES
@@ -76,18 +104,27 @@ def _load_model(mode):
     Caller must hold _model_lock via ensure_model_loading's swap protocol:
     we unload the previous model first so two models never sit in RAM.
     """
-    global _model, _model_mode, _model_error, _model_state
+    global _model, _model_mode, _model_error, _model_state, CLASS_NAMES
     try:
         import torch
         from ultralytics import YOLO
 
-        torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+        # Render free CPU is fractional (Dockerfile sets 1 thread):
+        # more threads only add allocator arenas/activation buffers.
+        torch.set_num_threads(max(1, int(os.environ.get("TAGIT_TORCH_THREADS", "2"))))
+        try:
+            torch.set_num_interop_threads(1)
+        except Exception:
+            pass
         with _model_lock:  # wait for in-flight inference, block new ones
             _model = None
             _model_mode = None
-            gc.collect()
+            _trim_memory()  # actually release the old model's arenas
             model = YOLO(_model_path(mode))  # downloads weights here if missing
-            model.predict(np.zeros((64, 64, 3), dtype=np.uint8), verbose=False)
+            model.predict(np.zeros((320, 320, 3), dtype=np.uint8),
+                          imgsz=320, verbose=False)
+            if CLASS_NAMES is None:
+                CLASS_NAMES = [model.names[i] for i in sorted(model.names)]
             _model = model
             _model_mode = mode
         _model_state = "ready"
@@ -159,8 +196,8 @@ def health():
             status="ok",
             model=MODELS[mode],
             mode=mode,
-            classes=len(_model.names),
-            device=str(_model.device),
+            classes=len(CLASS_NAMES) if CLASS_NAMES else 80,
+            device="cpu",
         )
     if _model_state == "error":
         return jsonify(status="model_error", model=MODELS[mode], mode=mode,
@@ -171,13 +208,15 @@ def health():
 
 @app.get("/api/classes")
 def classes():
+    if CLASS_NAMES:
+        return jsonify(classes=CLASS_NAMES, count=len(CLASS_NAMES))
     try:
-        model = get_model(_model_mode or _loading_mode or DEFAULT_MODE, wait_seconds=30)
+        get_model(_model_mode or _loading_mode or DEFAULT_MODE, wait_seconds=30)
     except ModelNotReady as exc:
         return jsonify(error=str(exc), retry=True), 503
     except Exception:
         return jsonify(error="Model unavailable", detail=_model_error), 503
-    names = [model.names[i] for i in sorted(model.names)]
+    names = CLASS_NAMES or []
     return jsonify(classes=names, count=len(names))
 
 
@@ -207,8 +246,18 @@ def _decode_frame():
     if len(raw) > MAX_IMAGE_BYTES:
         raise ValueError("Image too large (max 8 MB).")
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    del raw
     if img is None:
         raise ValueError("Could not decode image.")
+    # Downscale BEFORE inference: coordinates are normalized, so boxes
+    # still map to the original frame, but letterbox/activation memory
+    # stays bounded no matter what the client uploads.
+    h, w = img.shape[:2]
+    cap = FRAME_CAP[quality]
+    if max(h, w) > cap:
+        scale = cap / max(h, w)
+        img = cv2.resize(img, (round(w * scale), round(h * scale)),
+                         interpolation=cv2.INTER_AREA)
     return img, min(max(conf, 0.05), 0.95), mode, quality
 
 
@@ -220,7 +269,10 @@ def detect():
         return jsonify(error=str(exc)), 400
     try:
         # First frame after a cold boot / model switch may wait for download.
-        model = get_model(mode, wait_seconds=90)
+        # NOTE: don't keep the returned reference — holding it across a
+        # swap keeps BOTH models resident. We re-read the global under
+        # the inference lock below.
+        get_model(mode, wait_seconds=90)
     except ModelNotReady as exc:
         return jsonify(error=f"{exc} Try again in a few seconds.", retry=True), 503
     except Exception:
@@ -228,27 +280,42 @@ def detect():
 
     h, w = img.shape[:2]
     imgsz = IMGSZ[(mode, quality)]
-    start = time.perf_counter()
-    # Ultralytics models aren't documented thread-safe; serialize inference.
-    # Re-check identity under the lock in case a swap raced us.
-    with _model_lock:
-        if _model is not model:
+    # Serialize inference (thread-safety + memory: two concurrent
+    # inferences double activation memory and OOM the 512 MB worker).
+    # Bounded wait: answer 503 JSON the client can retry instead of
+    # piling decoded frames up in memory behind a slow inference.
+    if not _model_lock.acquire(timeout=25):
+        return jsonify(error="Server busy detecting, retry.", retry=True), 503
+    try:
+        if _model is None or _model_mode != mode:
             return jsonify(error="Model is switching, retry.", retry=True), 503
-        # Photo + Accurate gets test-time augmentation: bench showed
-        # bus 0.80->0.93 and tie 0.42->0.76 for ~3x latency, fine for a
-        # one-off photo, too slow for live frames.
+        model = _model
+        start = time.perf_counter()  # inference only, not load/queue wait
+        # Photo + Accurate gets test-time augmentation at imgsz 640
+        # (was 960: bench showed better accuracy AND ~70 MB less peak).
         result = model.predict(img, conf=conf, imgsz=imgsz, iou=0.5,
-                               max_det=60, verbose=False,
+                               max_det=40, verbose=False,
                                augment=(quality == "photo" and mode == "accurate"))[0]
+        names = model.names
+        boxes = [(names[int(b.cls[0])], float(b.conf[0]),
+                  [float(v) for v in b.xyxy[0].tolist()]) for b in result.boxes]
+        del result, model
+    except Exception as exc:  # never 502-crash on an inference error
+        return jsonify(error=f"Detection failed: {type(exc).__name__}",
+                       retry=True), 503
+    finally:
+        _model_lock.release()
+        del img
+        if quality == "photo":
+            _trim_memory()  # TTA arenas back to the OS
     inference_ms = round((time.perf_counter() - start) * 1000, 1)
 
     detections = []
-    for box in result.boxes:
-        x1, y1, x2, y2 = (float(v) for v in box.xyxy[0].tolist())
+    for label, conf_v, (x1, y1, x2, y2) in boxes:
         detections.append(
             {
-                "label": model.names[int(box.cls[0])],
-                "confidence": round(float(box.conf[0]), 4),
+                "label": label,
+                "confidence": round(conf_v, 4),
                 "x1": round(x1 / w, 5),
                 "y1": round(y1 / h, 5),
                 "x2": round(x2 / w, 5),

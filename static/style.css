@@ -398,3 +398,35 @@ kbd{font-family:var(--mono);font-size:12.5px;font-weight:600;background:var(--pa
   #status-text{max-width:92px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .theme-toggle{width:40px;height:40px;flex:none}
 }
+
+/* ---------- round 6: reliability + camera extras + polish ---------- */
+.mobile-nav a{flex:1 1 0;min-width:0}
+@media (max-width:720px){
+  .mobile-nav{display:grid;grid-template-columns:repeat(5,1fr);gap:2px;padding:6px}
+  .mobile-nav a{font-size:10.5px;padding:7px 0 6px;letter-spacing:.01em}
+  .mobile-nav a svg{width:20px;height:20px}
+  .mobile-nav a.active{box-shadow:0 6px 16px -8px rgba(0,0,0,.55)}
+}
+.ctl-btn.on{background:var(--signal);border-color:#fff;color:#fff}
+.ctl-zoom{font-family:var(--mono);font-size:15px;font-weight:600}
+.focus-ring{position:absolute;width:64px;height:64px;margin:-32px 0 0 -32px;z-index:8;
+  border:2px solid #ffd60a;border-radius:10px;pointer-events:none;
+  animation:focus-ring .7s cubic-bezier(.22,1,.36,1) both}
+@keyframes focus-ring{0%{transform:scale(1.5);opacity:0}25%{opacity:1}100%{transform:scale(1);opacity:0}}
+.stage{cursor:pointer}
+.stage:has(.stage-empty:not([hidden])){cursor:default}
+.panel,.transport,.guide-group,.prose-card{border-radius:16px}
+.stage{border-radius:18px}
+.btn{border-radius:11px}
+.detection-list li{transition:background .15s ease}
+.detection-list li:hover{background:var(--paper-2)}
+html[data-theme="dark"] .stage{border-color:#33393f}
+html[data-theme="dark"] .panel-head{border-bottom-color:var(--line-strong)}
+html[data-theme="dark"] .guide-group li{background:var(--paper-2)}
+html[data-theme="dark"] .mobile-nav{box-shadow:0 18px 40px -12px rgba(0,0,0,.85)}
+.error-banner{animation:rise .35s cubic-bezier(.22,1,.36,1) both}
+@media (max-width:640px){
+  .stage-controls{gap:18px}
+  .ctl-btn{width:52px;height:52px}
+  .shutter{width:68px;height:68px}
+}

@@ -14,7 +14,12 @@ ENV HOME=/home/user \
     YOLO_CONFIG_DIR=/tmp/Ultralytics \
     MPLCONFIGDIR=/tmp/matplotlib \
     TAGIT_MODEL_DIR=/home/user/app/models \
-    TAGIT_WARMUP=1
+    TAGIT_WARMUP=1 \
+    TAGIT_TORCH_THREADS=1 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=65536 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1
 WORKDIR /home/user/app
 
 # CPU-only PyTorch first (much smaller than the CUDA build), then app deps.
@@ -41,6 +46,8 @@ COPY --chown=user static ./static
 # warmup thread; /api/health reports "loading" until it's ready.
 
 EXPOSE 7860
-# One worker: the model is ~loaded once and inference is serialized in app.py.
-# Threads let health/UI requests through while a frame is being processed.
-CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-7860} --workers 1 --threads 4 --timeout 120 app:app"]
+# One worker: the model is loaded once and inference is serialized in app.py.
+# 2 threads: health/UI stay responsive during a frame without extra
+# per-thread arenas. max-requests recycles the worker periodically so
+# allocator bloat can never accumulate into an OOM (weights stay on disk).
+CMD ["sh", "-c", "gunicorn --bind 0.0.0.0:${PORT:-7860} --workers 1 --threads 2 --timeout 120 --max-requests 400 --max-requests-jitter 60 app:app"]

@@ -19,12 +19,20 @@ const GROUPS = {
   "Small stuff": ["book","scissors","teddy bear","hair drier","toothbrush","vase"],
 };
 
+/* localStorage can throw (private mode / blocked cookies): never let
+   a preference read/write kill the whole app. */
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch { /* ignore */ } },
+};
+
 let stream = null, running = false, inFlight = false, mode = "idle"; // idle | live | upload
-let facing = localStorage.getItem("tagit-facing") === "environment" ? "environment" : "user";           // front camera first: he wants to see himself
-let modelMode = localStorage.getItem("tagit-model") === "fast" ? "fast" : "accurate";    // fast = YOLO11n, accurate = YOLO11s
+let facing = store.get("tagit-facing") === "environment" ? "environment" : "user";           // front camera first: he wants to see himself
+let modelMode = store.get("tagit-model") === "fast" ? "fast" : "accurate";    // fast = YOLO11n, accurate = YOLO11s
 let lastDetections = [], frameTimes = [], captures = 0;
 let tracks = [];               // smoothed boxes: {label,conf,x1,y1,x2,y2,tx1..,alpha,seen}
 let rafId = null, latencyEma = 700; // adaptive frame cap input
+let failStreak = 0;                 // consecutive live detection failures
 
 const mirrored = () => mode === "live" && facing === "user";
 
@@ -218,15 +226,38 @@ function applyResult(data) {
 }
 
 /* ---------- detection calls ---------- */
-async function detectBlob(blob, quality) {
+async function detectBlob(blob, quality, attempt = 0) {
   const form = new FormData();
   form.append("image", blob, "frame.jpg");
   form.append("conf", confInput.value / 100);
   form.append("model", modelMode);
   form.append("quality", quality); // live | photo
-  const res = await fetch("/api/detect", { method: "POST", body: form });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Detection failed (${res.status}).`);
+  let res, data;
+  try {
+    res = await fetch("/api/detect", { method: "POST", body: form });
+    data = await res.json().catch(() => ({}));
+  } catch (err) {
+    // Network drop / server restarting (free-tier OOM or sleep wake):
+    // retry with backoff instead of dying on the first failure.
+    if (attempt < 3) {
+      await sleep(1000 * 2 ** attempt);
+      return detectBlob(blob, quality, attempt + 1);
+    }
+    throw new Error("Can't reach the detection server — it may be waking up. Try again in a few seconds.");
+  }
+  if (!res.ok) {
+    // 502/503 = worker busy/restarting/switching model: retryable.
+    if ((res.status === 502 || res.status === 503) && attempt < 3) {
+      $("status-text").textContent = "server busy, retrying…";
+      await sleep(1200 * 2 ** attempt);
+      return detectBlob(blob, quality, attempt + 1);
+    }
+    throw new Error(data.error || `Detection failed (${res.status}).`);
+  }
+  if ($("status-text").textContent !== "ready") {
+    $("status-dot").className = "status-dot ok";
+    $("status-text").textContent = "ready";
+  }
   return data;
 }
 const grabCanvas = document.createElement("canvas");
@@ -234,9 +265,9 @@ async function liveLoop() {
   if (!running) return;
   if (!inFlight && video.videoWidth) {
     inFlight = true;
-    // Cap the LONGEST side at 1280 (bench: +conf vs 960, no latency cost
-    // at imgsz 640). Portrait frames used to shrink to ~360px wide.
-    const cap = latencyEma > 1600 ? 832 : latencyEma > 1000 ? 1024 : 1280;
+    // Cap the LONGEST side at 1024: imgsz is 640, and smaller frames
+    // keep the free-tier server's decode memory bounded (reliability).
+    const cap = latencyEma > 1600 ? 768 : latencyEma > 1000 ? 896 : 1024;
     const scale = Math.min(1, cap / Math.max(video.videoWidth, video.videoHeight));
     grabCanvas.width = Math.round(video.videoWidth * scale);
     grabCanvas.height = Math.round(video.videoHeight * scale);
@@ -244,6 +275,7 @@ async function liveLoop() {
     grabCanvas.toBlob(async (blob) => {
       try {
         const result = await detectBlob(blob, "live");
+        failStreak = 0;
         latencyEma = latencyEma * 0.65 + result.inference_ms * 0.35;
         applyResult(result);
         showError("");
@@ -251,12 +283,18 @@ async function liveLoop() {
         frameTimes = [...frameTimes.filter((t) => now - t < 3000), now];
         $("hud-fps").textContent = `${(frameTimes.length / 3).toFixed(1)} FPS`;
       } catch (err) {
-        showError(`Detection error: ${err.message}`);
+        // Back off instead of hammering a struggling server every frame;
+        // the loop auto-recovers once detection succeeds again.
+        failStreak++;
+        showError(failStreak >= 3
+          ? `Detection error: ${err.message} Retrying automatically…`
+          : "");
+        await sleep(Math.min(6000, 800 * 2 ** failStreak));
       } finally {
         inFlight = false;
         if (running) requestAnimationFrame(liveLoop);
       }
-    }, "image/jpeg", latencyEma > 1600 ? 0.8 : 0.88);
+    }, "image/jpeg", latencyEma > 1600 ? 0.8 : 0.86);
   } else {
     requestAnimationFrame(liveLoop);
   }
@@ -269,7 +307,74 @@ async function liveLoop() {
    happily returns the front camera again. Now: stop tracks FIRST,
    then walk a constraint ladder, verifying what we actually got. */
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const SIZE = { width: { ideal: 1280 }, height: { ideal: 960 } };
+const SIZE = { width: { ideal: 1280 }, height: { ideal: 960 }, frameRate: { ideal: 30, max: 30 } };
+
+/* Best-effort camera extras: continuous focus/exposure, torch and zoom
+   buttons only when the device actually supports them. */
+let torchOn = false, zoomSteps = [], zoomIdx = 0;
+async function applyCameraCapabilities() {
+  const track = stream?.getVideoTracks?.()[0];
+  const torchBtn = $("btn-torch"), zoomBtn = $("btn-zoom");
+  torchOn = false; torchBtn.classList.remove("on");
+  if (!track?.getCapabilities) { torchBtn.hidden = true; zoomBtn.hidden = true; return; }
+  const caps = track.getCapabilities();
+  const advanced = [];
+  if (caps.focusMode?.includes("continuous")) advanced.push({ focusMode: "continuous" });
+  if (caps.exposureMode?.includes("continuous")) advanced.push({ exposureMode: "continuous" });
+  if (caps.whiteBalanceMode?.includes("continuous")) advanced.push({ whiteBalanceMode: "continuous" });
+  if (advanced.length) {
+    try { await track.applyConstraints({ advanced }); } catch { /* optional */ }
+  }
+  torchBtn.hidden = !caps.torch;
+  if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+    const { min, max } = caps.zoom;
+    zoomSteps = [min, Math.min(max, min * 2), Math.min(max, min * 3)]
+      .filter((v, i, a) => a.indexOf(v) === i);
+    zoomIdx = 0;
+    $("zoom-label").textContent = "1×";
+    zoomBtn.hidden = zoomSteps.length < 2;
+  } else {
+    zoomBtn.hidden = true;
+  }
+}
+$("btn-torch").addEventListener("click", async () => {
+  const track = stream?.getVideoTracks?.()[0];
+  if (!track) return;
+  try {
+    torchOn = !torchOn;
+    await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+    $("btn-torch").classList.toggle("on", torchOn);
+  } catch { showToast("Flashlight not available on this camera."); }
+});
+$("btn-zoom").addEventListener("click", async () => {
+  const track = stream?.getVideoTracks?.()[0];
+  if (!track || zoomSteps.length < 2) return;
+  zoomIdx = (zoomIdx + 1) % zoomSteps.length;
+  try {
+    await track.applyConstraints({ advanced: [{ zoom: zoomSteps[zoomIdx] }] });
+    $("zoom-label").textContent = `${zoomIdx + 1}×`;
+  } catch { /* zoom unsupported mid-stream: ignore */ }
+});
+/* Tap the stage to focus there (where supported) + show a focus ring. */
+stage.addEventListener("click", async (e) => {
+  if (mode !== "live" || e.target.closest("button")) return;
+  const rect = stage.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width;
+  const y = (e.clientY - rect.top) / rect.height;
+  const ring = document.createElement("div");
+  ring.className = "focus-ring";
+  ring.style.left = `${x * 100}%`; ring.style.top = `${y * 100}%`;
+  stage.appendChild(ring);
+  setTimeout(() => ring.remove(), 700);
+  const track = stream?.getVideoTracks?.()[0];
+  const caps = track?.getCapabilities?.();
+  if (caps?.focusMode?.includes("single-shot") || caps?.pointsOfInterest) {
+    try {
+      await track.applyConstraints({ advanced: [{ pointsOfInterest: [{ x, y }], focusMode: "single-shot" }] });
+      setTimeout(() => track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {}), 1200);
+    } catch { /* tap focus is best-effort */ }
+  }
+});
 
 function trackFacing(streamObj) {
   const track = streamObj?.getVideoTracks?.()[0];
@@ -370,7 +475,7 @@ async function startCamera(target = facing, { isFlip = false } = {}) {
   }
   stream = opened.stream;
   facing = opened.facing;
-  localStorage.setItem("tagit-facing", facing);
+  store.set("tagit-facing", facing);
   uploadImg.hidden = true;
   video.hidden = false;
   video.muted = true;
@@ -396,6 +501,7 @@ async function startCamera(target = facing, { isFlip = false } = {}) {
     showToast(facing === "environment" ? "Back camera" : "Front camera");
   }
   setHud(); startDrawLoop();
+  applyCameraCapabilities();
   if (!wasRunning) liveLoop();
   flipBtn.classList.remove("loading"); flipBtn.disabled = false;
   cameraBusy = false;
@@ -409,6 +515,7 @@ function stopCamera() {
   $("hud-fps").textContent = "-- FPS"; $("hud-ms").textContent = "-- ms";
   stageEmpty.hidden = false; scanline.hidden = true;
   $("stage-controls").hidden = true;
+  $("btn-torch").hidden = true; $("btn-zoom").hidden = true; torchOn = false;
   stage.style.aspectRatio = ""; stage.style.width = "";
   stage.classList.remove("portrait");
   $("btn-toggle-label").textContent = "Start camera"; btnCapture.disabled = true;
@@ -423,7 +530,7 @@ $("btn-flip").addEventListener("click", () =>
 /* ---------- model switch ---------- */
 function setModelMode(next) {
   modelMode = next;
-  localStorage.setItem("tagit-model", next);
+  store.set("tagit-model", next);
   for (const m of ["fast", "accurate"]) {
     const btn = $(`model-${m}`);
     btn.classList.toggle("active", m === next);
@@ -441,6 +548,10 @@ $("file-input").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   e.target.value = "";
   if (!file) return;
+  if (!file.type.startsWith("image/")) {
+    showError("That file isn't an image. Pick a JPG or PNG photo.");
+    return;
+  }
   stopCamera();
   showError("");
   uploadImg.src = URL.createObjectURL(file);
@@ -454,11 +565,33 @@ $("file-input").addEventListener("change", async (e) => {
   $("hud-mode").textContent = "ANALYZING…";
   showToast(modelMode === "accurate" ? "Analyzing photo — Accurate takes a few seconds…" : "Analyzing photo…");
   try {
-    applyResult(await detectBlob(file, "photo"));
+    applyResult(await detectBlob(await downscalePhoto(file), "photo"));
   } catch (err) {
     showError(`Detection error: ${err.message}`);
+  } finally {
+    setHud();
   }
 });
+
+/* Phone photos are often 4000px+/several MB; sending them raw spikes
+   server decode memory. Downscale to 1600px longest side client-side
+   (server caps again at 1280). Falls back to the original file. */
+async function downscalePhoto(file) {
+  try {
+    const bmp = await createImageBitmap(file);
+    const cap = 1600;
+    if (Math.max(bmp.width, bmp.height) <= cap) { bmp.close?.(); return file; }
+    const scale = cap / Math.max(bmp.width, bmp.height);
+    const c = document.createElement("canvas");
+    c.width = Math.round(bmp.width * scale);
+    c.height = Math.round(bmp.height * scale);
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close?.();
+    return await new Promise((r) => c.toBlob((b) => r(b || file), "image/jpeg", 0.88));
+  } catch {
+    return file;
+  }
+}
 
 /* ---------- capture ---------- */
 function capture() {
@@ -514,8 +647,8 @@ function syncConf() {
   const pct = ((confInput.value - confInput.min) / (confInput.max - confInput.min)) * 100;
   confInput.style.setProperty("--fill", `${pct}%`);
 }
-confInput.addEventListener("input", () => { syncConf(); localStorage.setItem("tagit-conf", confInput.value); });
-const savedConf = Number(localStorage.getItem("tagit-conf"));
+confInput.addEventListener("input", () => { syncConf(); store.set("tagit-conf", confInput.value); });
+const savedConf = Number(store.get("tagit-conf"));
 if (savedConf >= 5 && savedConf <= 95) confInput.value = savedConf;
 syncConf();
 window.addEventListener("resize", drawBoxes);
@@ -536,6 +669,7 @@ async function init() {
       if (res.ok && data.status === "ok") {
         $("status-dot").className = "status-dot ok";
         $("status-text").textContent = "ready";
+        if (errorBanner.textContent.includes("waking")) showError("");
         break;
       }
       if (res.ok && data.status === "loading") {
@@ -546,10 +680,13 @@ async function init() {
       }
       throw new Error(data.error || "model error");
     } catch (err) {
+      // Server may be waking from free-tier sleep: keep polling and
+      // recover on our own instead of giving up with a dead banner.
       $("status-dot").className = "status-dot bad";
-      $("status-text").textContent = "backend issue";
-      showError(`Backend/model problem: ${err.message}. Check that the Flask server is running.`);
-      break;
+      $("status-text").textContent = "waking server…";
+      if (attempt > 3) showError("Server is waking up (free hosting sleeps when idle). This can take about a minute — detection will start working on its own.");
+      await new Promise((r) => setTimeout(r, 4000));
+      continue;
     }
   }
   setHud();
@@ -562,7 +699,7 @@ window.__tagit = { cameraAttempts, openCameraStream, trackFacing };
 /* ---------- theme ---------- */
 function setTheme(theme) {
   document.documentElement.dataset.theme = theme;
-  localStorage.setItem("tagit-theme", theme);
+  store.set("tagit-theme", theme);
   document.querySelector('meta[name="theme-color"]')
     ?.setAttribute("content", theme === "dark" ? "#0d0f10" : "#f3efe6");
 }
