@@ -37,6 +37,18 @@ function showError(msg) {
   errorBanner.textContent = msg;
   errorBanner.hidden = !msg;
 }
+let toastTimer = null;
+function showToast(msg) {
+  const toast = $("toast");
+  toast.textContent = msg;
+  toast.hidden = false;
+  requestAnimationFrame(() => toast.classList.add("show"));
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toast.classList.remove("show");
+    setTimeout(() => { toast.hidden = true; }, 300);
+  }, 3600);
+}
 function setHud() {
   $("hud-mode").textContent = mode === "live" ? "● LIVE" : mode === "upload" ? "PHOTO" : "STANDBY";
   $("hud-mode").classList.toggle("live", mode === "live");
@@ -154,8 +166,12 @@ function drawBoxes() {
   }
   ctx.globalAlpha = 1;
 }
+let lastListSig = "";
 function renderList() {
   const list = $("detection-list");
+  const sig = mode + "|" + lastDetections.map((d) => `${d.label}:${Math.round(d.confidence * 20)}`).sort().join(",");
+  if (sig === lastListSig) return;
+  lastListSig = sig;
   const byLabel = new Map();
   for (const d of lastDetections) {
     const e = byLabel.get(d.label) || { n: 0, best: 0 };
@@ -234,26 +250,114 @@ async function liveLoop() {
   }
 }
 
-/* ---------- camera ---------- */
-async function startCamera() {
-  showError("");
-  let newStream;
+/* ---------- camera ----------
+   Flip used to fail on phones for two reasons: the new stream was
+   requested while the old one was still running (many Android cameras
+   refuse a second open -> NotReadableError), and facingMode:{ideal}
+   happily returns the front camera again. Now: stop tracks FIRST,
+   then walk a constraint ladder, verifying what we actually got. */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const SIZE = { width: { ideal: 1280 }, height: { ideal: 960 } };
+
+function trackFacing(streamObj) {
+  const track = streamObj?.getVideoTracks?.()[0];
+  if (!track) return null;
+  const fm = track.getSettings?.().facingMode;
+  if (fm === "user" || fm === "environment") return fm;
+  const label = (track.label || "").toLowerCase();
+  if (/back|rear|environment|world/.test(label)) return "environment";
+  if (/front|user|facetime|selfie/.test(label)) return "user";
+  return null;
+}
+
+async function cameraAttempts(target) {
+  const attempts = [
+    { video: { facingMode: { exact: target }, ...SIZE }, audio: false },
+    { video: { facingMode: target, ...SIZE }, audio: false },
+  ];
   try {
-    newStream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: facing },
-        width: { ideal: 1280 }, height: { ideal: 960 },
-      },
-      audio: false,
-    });
-  } catch (err) {
-    showError(err.name === "NotAllowedError"
-      ? "Camera permission was blocked. Allow camera access in your browser, or upload a photo instead."
-      : `Could not open the camera: ${err.message}. You can still upload a photo.`);
-    return false;
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter((d) => d.kind === "videoinput" && d.deviceId);
+    const want = target === "environment"
+      ? /back|rear|environment|world|camera 0/i
+      : /front|user|facetime|selfie|camera 1/i;
+    const match = cams.find((d) => want.test(d.label || ""));
+    if (match) attempts.push({ video: { deviceId: { exact: match.deviceId }, ...SIZE }, audio: false });
+    // Last resort per-device: try each remaining camera explicitly.
+    for (const cam of cams) {
+      if (cam !== match) attempts.push({ video: { deviceId: { exact: cam.deviceId } }, audio: false });
+    }
+  } catch { /* enumerateDevices unsupported/blocked: ladder still works */ }
+  attempts.push({ video: { ...SIZE }, audio: false });
+  attempts.push({ video: true, audio: false });
+  return attempts;
+}
+
+/* Open `target` facing. Caller must have stopped the old stream.
+   Returns {stream, facing} or throws the last error. */
+async function openCameraStream(target) {
+  const attempts = await cameraAttempts(target);
+  let lastErr = null, fallback = null;
+  for (const constraints of attempts) {
+    let candidate;
+    try {
+      candidate = await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastErr = err;
+      if (err.name === "NotAllowedError" || err.name === "SecurityError") throw err;
+      await sleep(120); // let the hardware release between tries
+      continue;
+    }
+    const got = trackFacing(candidate);
+    if (got === target || got === null) {
+      fallback?.getTracks().forEach((t) => t.stop());
+      return { stream: candidate, facing: got || target };
+    }
+    // Wrong side (ideal facingMode lied): keep as fallback, try harder.
+    if (!fallback) fallback = candidate;
+    else candidate.getTracks().forEach((t) => t.stop());
+    await sleep(120);
   }
+  if (fallback) return { stream: fallback, facing: trackFacing(fallback) || target };
+  throw lastErr || new Error("No camera available");
+}
+
+let cameraBusy = false;
+async function startCamera(target = facing, { isFlip = false } = {}) {
+  if (cameraBusy) return false;
+  cameraBusy = true;
+  const flipBtn = $("btn-flip");
+  flipBtn.classList.add("loading");
+  flipBtn.disabled = true;
+  showError("");
+  const prevFacing = facing;
+  const wasLive = mode === "live" && running;
+  // Stop the old stream BEFORE opening the new one (camera-busy fix).
   stream?.getTracks().forEach((t) => t.stop());
-  stream = newStream;
+  stream = null;
+  if (wasLive) await sleep(180); // hardware release on Android
+  let opened;
+  try {
+    opened = await openCameraStream(target);
+  } catch (err) {
+    if (isFlip && wasLive) {
+      // Flip failed: bring the previous camera back instead of black stage.
+      try { opened = await openCameraStream(prevFacing); }
+      catch { opened = null; }
+      if (opened) showToast("Couldn't open the other camera — staying on this one.");
+    }
+    if (!opened) {
+      showError(err.name === "NotAllowedError"
+        ? "Camera permission was blocked. Allow camera access in your browser, or upload a photo instead."
+        : `Could not open the camera: ${err.message}. You can still upload a photo.`);
+      if (wasLive) { running = false; mode = "idle"; stageEmpty.hidden = false; $("stage-controls").hidden = true; btnToggle.textContent = "Start camera"; }
+      flipBtn.classList.remove("loading"); flipBtn.disabled = false;
+      cameraBusy = false;
+      return false;
+    }
+  }
+  stream = opened.stream;
+  facing = opened.facing;
   uploadImg.hidden = true;
   video.hidden = false;
   video.muted = true;
@@ -269,19 +373,26 @@ async function startCamera() {
   try { await video.play(); } catch { /* autoplay attr + muted should cover it */ }
   const wasRunning = running;
   mode = "live"; running = true;
+  tracks = []; lastDetections = []; lastListSig = "";
   stageEmpty.hidden = true; scanline.hidden = false;
   $("stage-controls").hidden = false;
   btnToggle.textContent = "Stop camera";
   btnCapture.disabled = false;
+  if (isFlip) {
+    stage.classList.remove("flip-anim"); void stage.offsetWidth; stage.classList.add("flip-anim");
+    showToast(facing === "environment" ? "Back camera" : "Front camera");
+  }
   setHud(); startDrawLoop();
   if (!wasRunning) liveLoop();
+  flipBtn.classList.remove("loading"); flipBtn.disabled = false;
+  cameraBusy = false;
   return true;
 }
 function stopCamera() {
   running = false; mode = "idle";
   stream?.getTracks().forEach((t) => t.stop());
   stream = null; video.srcObject = null;
-  lastDetections = []; tracks = []; frameTimes = [];
+  lastDetections = []; tracks = []; frameTimes = []; lastListSig = "";
   $("hud-fps").textContent = "-- FPS"; $("hud-ms").textContent = "-- ms";
   stageEmpty.hidden = false; scanline.hidden = true;
   $("stage-controls").hidden = true;
@@ -290,14 +401,11 @@ function stopCamera() {
   btnToggle.textContent = "Start camera"; btnCapture.disabled = true;
   drawBoxes(); renderList(); setHud();
 }
-btnToggle.addEventListener("click", () => (running ? stopCamera() : startCamera()));
-btnStartEmpty.addEventListener("click", startCamera);
+btnToggle.addEventListener("click", () => (running ? stopCamera() : startCamera(facing)));
+btnStartEmpty.addEventListener("click", () => startCamera(facing));
 $("btn-stop").addEventListener("click", stopCamera);
-$("btn-flip").addEventListener("click", async () => {
-  const prev = facing;
-  facing = facing === "user" ? "environment" : "user";
-  if (!(await startCamera())) { facing = prev; }
-});
+$("btn-flip").addEventListener("click", () =>
+  startCamera(facing === "user" ? "environment" : "user", { isFlip: true }));
 
 /* ---------- model switch ---------- */
 function setModelMode(next) {
@@ -421,6 +529,8 @@ async function init() {
     }
   }
   setHud();
-  if (new URLSearchParams(location.search).has("autostart")) startCamera();
+  if (new URLSearchParams(location.search).has("autostart")) startCamera(facing);
 }
 init();
+
+window.__tagit = { cameraAttempts, openCameraStream, trackFacing };
