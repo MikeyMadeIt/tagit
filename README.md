@@ -11,7 +11,6 @@ photo instead.
 **Live demo:** https://tagit-1.onrender.com
 (free hosting — first open may take ~1 minute to wake the server)
 
-![Tagit detecting a bus and people, with labeled boxes](docs/screenshot.png)
 
 ## Features
 
