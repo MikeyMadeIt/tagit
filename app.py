@@ -33,7 +33,7 @@ if DEFAULT_MODE not in MODELS:
     DEFAULT_MODE = "accurate"
 # Inference resolution (longest side, letterboxed). Portrait phone frames
 # used to be squeezed to an effective ~360px wide; 768 keeps small objects.
-IMGSZ = {("fast", "live"): 640, ("accurate", "live"): 768,
+IMGSZ = {("fast", "live"): 640, ("accurate", "live"): 640,
          ("fast", "photo"): 768, ("accurate", "photo"): 960}
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB per frame, plenty for webcam JPEGs
 
